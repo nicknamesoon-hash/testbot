@@ -1,0 +1,181 @@
+#!/bin/bash
+# botctl: manage Telegram bots run by the Homedroid "Telegram bots" deployment.
+# Bots live in /root/bots/<name>; the runner picks up changes within a few seconds.
+set -euo pipefail
+BOTS=${BOTS_DIR:-/root/bots}
+TPL=/srv/telegram-bots/templates
+
+die() { echo "botctl: $*" >&2; exit 1; }
+need() { [ -n "${1:-}" ] || die "bot name required"; [ -d "$BOTS/$1" ] || die "no bot '$1' (botctl list)"; }
+valid() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || die "name: lowercase letters, digits, - and _"; }
+
+usage() {
+cat <<'EOF'
+Usage: botctl <command> [args]
+
+  list                     bots and their state
+  new <name> [py|node]     create a bot from a template (starts disabled)
+  token <name>             set BOT_TOKEN (asked interactively, not saved in history)
+  env <name>               edit the bot's .env in nano
+  install <name>           install dependencies (pip venv / npm)
+  start <name>             enable and start the bot
+  stop <name>              stop and disable the bot
+  restart <name>           restart the bot
+  logs <name> [-f]         show the bot's log (-f to follow)
+  deploykey <name>         create/show the bot's SSH deploy key (add it to the GitHub repo)
+  link <name> <git-url> [branch]
+                           connect the bot folder to a git repo (git@github.com:user/repo.git),
+                           take its code and turn on auto-deploy
+  clone <name> <git-url>   create a new bot from a git repository (same as link)
+  autoupdate <name> on|off auto-deploy new commits (checked every minute)
+  update <name>            pull now + install + restart
+  rm <name>                delete the bot folder (asks first)
+  runner                   runner status
+
+Bot folder: bot.py | main.py (Python), index.js | package.json (Node) or run.sh,
+plus .env with BOT_TOKEN=... Python venvs see Alpine's py3-* packages
+(apk add py3-aiohttp ...), which helps with libraries that need compiling.
+EOF
+}
+
+status_of() {
+  python3 - "$1" <<'PY'
+import json, sys, time
+try:
+    s = json.load(open("/root/bots/.status.json"))
+except Exception:
+    print("runner-off"); sys.exit()
+if time.time() - s.get("updated", 0) > 30:
+    print("runner-off"); sys.exit()
+b = s["bots"].get(sys.argv[1])
+if not b: print("pending"); sys.exit()
+out = b["state"]
+if b["pid"]: out += f" pid={b['pid']} up={int(time.time()-b['since'])}s"
+if b["restarts"]: out += f" restarts={b['restarts']}"
+if b["last_exit"] is not None and b["state"] != "running": out += f" last_exit={b['last_exit']}"
+print(out)
+PY
+}
+
+kind_of() {
+  local d=$BOTS/$1
+  if [ -f "$d/run.sh" ]; then echo custom
+  elif [ -f "$d/package.json" ] || [ -f "$d/index.js" ]; then echo node
+  else echo py; fi
+}
+
+do_install() {
+  local d=$BOTS/$1
+  cd "$d"
+  case $(kind_of "$1") in
+    py)
+      [ -x .venv/bin/python ] || python3 -m venv --system-site-packages .venv
+      .venv/bin/pip install -q --upgrade pip
+      if [ -f requirements.txt ]; then .venv/bin/pip install -r requirements.txt
+      elif [ -f pyproject.toml ]; then .venv/bin/pip install .; fi ;;
+    node)
+      if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi ;;
+    custom) [ -x ./install.sh ] || [ -f ./install.sh ] && sh ./install.sh || echo "custom bot: nothing to install" ;;
+  esac
+}
+
+deploykey() {
+  local k=/root/.ssh/bot_$1
+  command -v ssh-keygen >/dev/null && command -v ssh >/dev/null || apk add -q --no-cache openssh-client >&2
+  mkdir -p /root/.ssh; chmod 700 /root/.ssh
+  # GitHub's host key, checked against its published fingerprint before it's trusted.
+  if ! grep -qs '^github.com ' /root/.ssh/known_hosts; then
+    local hk; hk=$(ssh-keyscan -t ed25519 github.com 2>/dev/null | grep '^github.com ')
+    if [ -n "$hk" ] && echo "$hk" | ssh-keygen -lf - | grep -q 'SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU'; then
+      echo "$hk" >> /root/.ssh/known_hosts
+    else
+      echo "warning: couldn't verify github.com's host key" >&2
+    fi
+  fi
+  [ -f "$k" ] || ssh-keygen -q -t ed25519 -N '' -C "homedroid-bot-$1" -f "$k"
+  echo "Deploy key for $1 (GitHub repo > Settings > Deploy keys > Add, read-only is enough):"
+  cat "$k.pub"
+}
+
+cmd=${1:-help}; shift || true
+case $cmd in
+  list|ls)
+    mkdir -p "$BOTS"
+    printf '%-20s %-6s %s\n' NAME TYPE STATE
+    for d in "$BOTS"/*/; do
+      [ -d "$d" ] || continue
+      n=$(basename "$d")
+      printf '%-20s %-6s %s\n' "$n" "$(kind_of "$n")" "$(status_of "$n")"
+    done ;;
+  new)
+    n=${1:-}; t=${2:-py}; valid "$n"
+    [ -e "$BOTS/$n" ] && die "'$n' already exists"
+    [ -d "$TPL/$t" ] || die "template must be py or node"
+    mkdir -p "$BOTS"; cp -r "$TPL/$t" "$BOTS/$n"
+    touch "$BOTS/$n/.disabled"
+    printf 'BOT_TOKEN=\n' > "$BOTS/$n/.env"; chmod 600 "$BOTS/$n/.env"
+    echo "Created $BOTS/$n ($t). Next:"
+    echo "  botctl token $n     # paste the token from @BotFather"
+    echo "  botctl install $n"
+    echo "  botctl start $n" ;;
+  token)
+    need "${1:-}"; n=$1
+    read -r -s -p "BOT_TOKEN for $n: " tok; echo
+    [[ "$tok" =~ ^[0-9]+:[A-Za-z0-9_-]{30,}$ ]] || die "that doesn't look like a bot token"
+    f=$BOTS/$n/.env; touch "$f"; chmod 600 "$f"
+    grep -v '^BOT_TOKEN=' "$f" > "$f.tmp" || true
+    { echo "BOT_TOKEN=$tok"; cat "$f.tmp"; } > "$f"; rm -f "$f.tmp"
+    touch "$BOTS/$n/.restart"; echo "Token saved." ;;
+  env) need "${1:-}"; nano "$BOTS/$1/.env"; touch "$BOTS/$1/.restart" ;;
+  install) need "${1:-}"; do_install "$1"; echo "Dependencies installed for $1." ;;
+  start|enable)
+    need "${1:-}"
+    grep -q '^BOT_TOKEN=.' "$BOTS/$1/.env" 2>/dev/null || echo "warning: BOT_TOKEN is empty (botctl token $1)" >&2
+    rm -f "$BOTS/$1/.disabled"; touch "$BOTS/$1/.restart"; echo "Starting $1..." ;;
+  stop|disable) need "${1:-}"; touch "$BOTS/$1/.disabled"; echo "Stopping $1..." ;;
+  restart) need "${1:-}"; touch "$BOTS/$1/.restart"; echo "Restarting $1..." ;;
+  logs|log)
+    need "${1:-}"
+    if [ "${2:-}" = "-f" ]; then tail -n 50 -F "$BOTS/$1/bot.log"; else tail -n 100 "$BOTS/$1/bot.log" 2>/dev/null || echo "(no log yet)"; fi ;;
+  deploykey) valid "${1:-}"; deploykey "$1" ;;
+  link|clone)
+    n=${1:-}; url=${2:-}; br=${3:-main}; valid "$n"; [ -n "$url" ] || die "git url required"
+    if [ "$cmd" = clone ]; then
+      [ -e "$BOTS/$n" ] && die "'$n' already exists (use: botctl link $n $url)"
+      mkdir -p "$BOTS/$n"; touch "$BOTS/$n/.disabled"
+    fi
+    need "$n"; d=$BOTS/$n
+    [ -f "$d/.env" ] || { printf 'BOT_TOKEN=\n' > "$d/.env"; chmod 600 "$d/.env"; }
+    deploykey "$n" >/dev/null
+    [ -d "$d/.git" ] || git -C "$d" init -q -b "$br"
+    git -C "$d" remote remove origin 2>/dev/null || true
+    git -C "$d" remote add origin "$url"
+    git -C "$d" config core.sshCommand "ssh -i /root/.ssh/bot_$n -o IdentitiesOnly=yes"
+    if ! git -C "$d" fetch --depth 1 origin "$br"; then
+      echo; echo "Can't read $url yet. Add this deploy key to the repo (Settings > Deploy keys), then rerun:"
+      deploykey "$n"; exit 1
+    fi
+    git -C "$d" checkout -q -B "$br" 2>/dev/null || true
+    git -C "$d" reset -q --hard FETCH_HEAD
+    do_install "$n"
+    touch "$d/.autoupdate" "$d/.restart"
+    echo "Linked $n to $url ($br), auto-deploy on." ;;
+  autoupdate)
+    need "${1:-}"
+    case ${2:-} in on) touch "$BOTS/$1/.autoupdate"; echo "auto-deploy on" ;; off) rm -f "$BOTS/$1/.autoupdate"; echo "auto-deploy off" ;; *) die "on or off" ;; esac ;;
+  update)
+    need "${1:-}"; d=$BOTS/$1; [ -d "$d/.git" ] || die "$1 is not a git checkout"
+    br=$(git -C "$d" rev-parse --abbrev-ref HEAD)
+    git -C "$d" fetch --depth 1 origin "$br"; git -C "$d" reset -q --hard FETCH_HEAD
+    do_install "$1"; touch "$d/.restart"; echo "Updated $1 to $(git -C "$d" log -1 --format='%h %s')." ;;
+  rm)
+    need "${1:-}"
+    read -r -p "Delete $BOTS/$1 with all its files? Type the name to confirm: " c
+    [ "$c" = "$1" ] || die "cancelled"
+    touch "$BOTS/$1/.disabled"; sleep 4; rm -rf "${BOTS:?}/$1"; echo "Deleted $1." ;;
+  runner)
+    python3 -c 'import json,time;s=json.load(open("/root/bots/.status.json"));print("runner pid",s["runner_pid"],"- updated",int(time.time()-s["updated"]),"s ago")' 2>/dev/null \
+      || echo "runner is not running (check the 'Telegram bots' deployment in the Homedroid dashboard)" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac
