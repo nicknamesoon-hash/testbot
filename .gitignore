@@ -1,0 +1,10 @@
+# secrets and runtime files on the phone
+.env
+.venv/
+__pycache__/
+bot.log
+bot.log.1
+.disabled
+.restart
+.autoupdate
+data/
