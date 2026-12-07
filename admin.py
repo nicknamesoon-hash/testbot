@@ -1,9 +1,14 @@
-"""Адмін-бот: керування ботами на телефоні, статистика, створення ботів і підтримка.
+"""Адмін-бот: керування ботами на телефоні, статистика, створення ботів, підтримка, бани, доступ.
 
-Усі команди тут доступні лише ADMIN_ID. Підключення: admin.register(app) у main(),
-admin.start_background(app) у post_init, admin.stop_background() у post_shutdown.
+Доступ — за білим списком: власники (ADMIN_ID у .env) мають його завжди й керують списком,
+інші — якщо власник їх додав (таблиця admins у hub.py). Решта бачить «доступ закрито», а
+власнику приходить запит із кнопкою «Дозволити».
+
+Підключення в bot.py: admin.register(app) у main() (ставить guard у group=-2),
+admin.on_start(app) у post_init, admin.stop_background у post_shutdown.
 """
 import asyncio
+import collections
 import html
 import logging
 import os
@@ -12,18 +17,27 @@ import time
 import warnings
 
 import telegram
-from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommandScopeChat,
+    InlineKeyboardButton as Btn,
+    InlineKeyboardMarkup,
+    MessageOriginUser,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.error import TelegramError
-from telegram.warnings import PTBUserWarning
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     ConversationHandler,
     MessageHandler,
+    TypeHandler,
     filters,
 )
+from telegram.warnings import PTBUserWarning
 
 import hub
 import manager
@@ -31,61 +45,198 @@ import manager
 log = logging.getLogger("admin")
 
 SELF = os.environ.get("BOT_NAME", "testbot")
-ADMINS = {int(x) for x in os.environ.get("ADMIN_ID", "").replace(" ", "").split(",") if x.isdigit()}
+OWNERS = {int(x) for x in os.environ.get("ADMIN_ID", "").replace(" ", "").split(",") if x.isdigit()}
+ADMINS = OWNERS  # сумісність: власники з .env
 SUPPORT_POLL = 5  # секунд між перевірками нових звернень
 
+# ---------- кнопки головного меню (ReplyKeyboard) ----------
+B_BOTS, B_STATS, B_NEW = "🤖 Боти", "📊 Статистика", "➕ Новий бот"
+B_BANS, B_ACCESS, B_HELP = "🚫 Бани", "👥 Доступ", "❓ Допомога"
+MENU_TEXTS = [B_BOTS, B_STATS, B_NEW, B_BANS, B_ACCESS, B_HELP]
+MENU = filters.Text(MENU_TEXTS)
+
 HELP = (
-    "<b>Адміністрування</b> (лише адмін)\n"
-    "/bots — боти на телефоні: увімкнути, вимкнути, перезапустити, лог\n"
-    "/stats — статистика всіх ботів\n"
-    "/newbot — створити бота за шаблоном\n"
+    "<b>Адміністрування</b> — кнопки меню внизу:\n"
+    f"{B_BOTS} — боти на телефоні: увімкнути, вимкнути, перезапустити, оновити, відкотити, "
+    "автооновлення, лог, бани, посилання\n"
+    f"{B_STATS} — стан і користувачі всіх ботів\n"
+    f"{B_NEW} — створити бота за шаблоном (назва може бути кирилицею)\n"
+    f"{B_BANS} — заблоковані користувачі (в окремому боті або в усій мережі)\n"
+    f"{B_ACCESS} — білий список адмін-бота (лише власник)\n"
     "Звернення з /support інших ботів приходять сюди: відповідайте на них реплаєм.\n"
+    "/cancel — скасувати поточну дію."
 )
-COMMANDS = [("bots", "Мої боти"), ("stats", "Статистика ботів"), ("newbot", "Створити бота")]
-
-
-def is_admin(update: Update) -> bool:
-    return bool(update.effective_user) and update.effective_user.id in ADMINS
-
-
-async def deny(update: Update) -> None:
-    await update.effective_message.reply_text("⛔ Лише для адміністратора (ADMIN_ID у .env).")
+COMMANDS = [("menu", "Меню"), ("bots", "Мої боти"), ("stats", "Статистика ботів"),
+            ("newbot", "Створити бота"), ("bans", "Бани"), ("access", "Білий список")]
 
 
 def e(s) -> str:
     return html.escape(str(s))
 
 
+# ---------- доступ ----------
+
+def is_owner(uid: int | None) -> bool:
+    return uid in OWNERS
+
+
+def uid_allowed(uid: int) -> bool:
+    if uid in OWNERS:
+        return True
+    return hub.is_whitelisted(uid) and not hub.is_banned(SELF, uid)
+
+
+def is_admin(update: Update) -> bool:
+    u = update.effective_user
+    return bool(u) and uid_allowed(u.id)
+
+
+def admin_ids() -> set[int]:
+    """Кому надсилати звернення й сповіщення: власники + білий список."""
+    ids = set(OWNERS)
+    try:
+        ids |= {r["user_id"] for r in hub.admins() if not hub.is_banned(SELF, r["user_id"])}
+    except Exception as ex:
+        log.warning("admins(): %s", ex)
+    return ids
+
+
+def who(u) -> str:
+    return u.full_name + (f" @{u.username}" if u.username else "")
+
+
+async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """group=-2: усе, крім білого списку, зупиняється тут."""
+    u = update.effective_user
+    if not u or await asyncio.to_thread(uid_allowed, u.id):
+        return
+    if update.callback_query:
+        await update.callback_query.answer("⛔ Доступ закрито", show_alert=True)
+    elif update.effective_message and update.effective_chat and update.effective_chat.type == "private":
+        if await asyncio.to_thread(hub.is_banned, SELF, u.id):
+            await update.effective_message.reply_text("⛔ Вас заблоковано.")
+        else:
+            await update.effective_message.reply_html(
+                f"⛔ Це приватний бот. Ваш ID: <code>{u.id}</code>\n"
+                "Запит на доступ надіслано власнику.")
+            if await asyncio.to_thread(hub.request_access, u.id, who(u)):
+                kb = InlineKeyboardMarkup([[Btn("✅ Дозволити", callback_data=f"accok:{u.id}"),
+                                            Btn("🚫 Забанити", callback_data=f"ban:*:{u.id}")]])
+                for o in OWNERS:
+                    try:
+                        await context.bot.send_message(
+                            o, f"🔔 Запит доступу до адмін-бота: {e(who(u))} (<code>{u.id}</code>)",
+                            parse_mode="HTML", reply_markup=kb)
+                    except TelegramError as ex:
+                        log.warning("Запит доступу власнику %s: %s", o, ex)
+    raise ApplicationHandlerStop
+
+
+async def deny(update: Update, owner_only: bool = False) -> None:
+    text = "⛔ Лише для власника." if owner_only else "⛔ Доступ закрито."
+    if update.callback_query:
+        await update.callback_query.answer(text, show_alert=True)
+    else:
+        await update.effective_message.reply_text(text)
+
+
+def menu_kb(uid: int | None) -> ReplyKeyboardMarkup:
+    rows = [[B_BOTS, B_STATS], [B_NEW, B_BANS]]
+    rows.append([B_ACCESS, B_HELP] if is_owner(uid) else [B_HELP])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
+async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(
+        "Меню внизу 👇", reply_markup=menu_kb(update.effective_user.id))
+
+
+# ---------- назви й посилання ботів ----------
+
+_username_failed: dict[str, float] = {}
+
+
+async def resolve_usernames(names: list[str]) -> dict[str, dict]:
+    """{бот: {title, username}}; відсутні username дізнається через getMe токеном бота."""
+    metas = {n: await asyncio.to_thread(hub.bot_meta, n) for n in names}
+
+    async def fetch(n: str) -> None:
+        token = manager.bot_token(n)
+        if not token or time.time() - _username_failed.get(n, 0) < 600:
+            return
+        try:
+            async with telegram.Bot(token) as b:
+                me = await asyncio.wait_for(b.get_me(), 8)
+            metas[n]["username"] = me.username
+            await asyncio.to_thread(hub.set_bot_meta, n, None, me.username)
+        except Exception as ex:
+            _username_failed[n] = time.time()
+            log.info("getMe(%s): %s", n, ex)
+
+    await asyncio.gather(*(fetch(n) for n in names if not metas[n]["username"]))
+    return metas
+
+
+def title_of(name: str, meta: dict | None = None) -> str:
+    return (meta or {}).get("title") or name
+
+
+def link(meta: dict) -> str | None:
+    return f"https://t.me/{meta['username']}" if meta.get("username") else None
+
+
 # ---------- /bots: список і картка бота ----------
 
-def bots_view() -> tuple[str, InlineKeyboardMarkup]:
+async def bots_view() -> tuple[str, InlineKeyboardMarkup]:
     status = manager.read_status()
     names = manager.list_bots()
+    metas = await resolve_usernames(names)
     lines = ["<b>Боти на телефоні</b>"]
     if status is None:
         lines.append("⚫ runner не оновлює стан: деплой «Telegram bots» у Homedroid зупинено?")
     if not names:
-        lines.append("Ботів немає. /newbot — створити.")
+        lines.append("Ботів немає. Створити — «➕ Новий бот».")
+    rows = []
     for n in names:
-        i = manager.info(n, status)
-        lines.append(f"{manager.STATE_ICONS.get(i['state'], '❔')} <b>{e(n)}</b> — "
+        i, m = manager.info(n, status), metas[n]
+        icon = manager.STATE_ICONS.get(i["state"], "❔")
+        at = f" · @{e(m['username'])}" if m["username"] else ""
+        lines.append(f"{icon} <b>{e(title_of(n, m))}</b>{at} — "
                      f"{manager.STATE_NAMES.get(i['state'], i['state'])}")
-    rows = [[Btn(n, callback_data=f"bot:{n}")] for n in names]
-    rows.append([Btn("🔄 Оновити", callback_data="bots"), Btn("➕ Новий бот", callback_data="newbot")])
+        row = [Btn(f"{icon} {title_of(n, m)}", callback_data=f"bot:{n}")]
+        if link(m):
+            row.append(Btn("🔗 Відкрити", url=link(m)))
+        rows.append(row)
+    rows.append([Btn("🔃 Стан", callback_data="bots"), Btn("➕ Новий бот", callback_data="newbot")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
-def card_view(name: str, note: str = "") -> tuple[str, InlineKeyboardMarkup]:
+KIND_NAMES = {"git": "git-репозиторій", "template": "з шаблону", "other": "інший"}
+
+
+async def card_view(name: str, note: str = "") -> tuple[str, InlineKeyboardMarkup]:
     i = manager.info(name, manager.read_status())
-    lines = [f"{manager.STATE_ICONS.get(i['state'], '❔')} <b>{e(name)}</b>"
-             f"{' (цей бот)' if name == SELF else ''}",
-             f"Стан: {manager.STATE_NAMES.get(i['state'], i['state'])}"]
+    m = (await resolve_usernames([name]))[name]
+    k = manager.kind(name)
+    lines = [f"{manager.STATE_ICONS.get(i['state'], '❔')} <b>{e(title_of(name, m))}</b>"
+             f"{' (цей бот)' if name == SELF else ''}"]
+    if m["username"]:
+        lines.append(f'<a href="{link(m)}">@{e(m["username"])}</a>')
+    lines.append(f"Тека: <code>{e(name)}</code>, {KIND_NAMES[k]}")
+    lines.append(f"Стан: {manager.STATE_NAMES.get(i['state'], i['state'])}")
     if i["since"]:
         lines.append(f"Працює: {manager.fmt_duration(time.time() - i['since'])}")
     if i["restarts"]:
         lines.append(f"Перезапусків: {i['restarts']}"
                      + (f", останній код виходу {i['last_exit']}" if i["last_exit"] is not None else ""))
-    lines.append(f"Автодеплой з git: {'так' if i['autoupdate'] and i['git'] else 'ні'}")
+    if k == "git":
+        lines.append(f"Версія: <code>{e(await manager.git_current(name))}</code>")
+    elif k == "template":
+        cur, last = manager.bot_template_version(name), manager.template_version()
+        lines.append(f"Шаблон: <code>{(cur or '?')[:7]}</code>"
+                     + (" (останній)" if cur == last else f", є новіший <code>{last[:7]}</code>"))
+    if k != "other":
+        lines.append(f"Автооновлення: {'✅ увімкнено' if manager.autoupdate_on(name) else '❌ вимкнено'}")
     lines.append(f"Лог: {manager.fmt_size(i['log_size'])}")
     try:
         u = hub.usage_stats(name)
@@ -102,43 +253,82 @@ def card_view(name: str, note: str = "") -> tuple[str, InlineKeyboardMarkup]:
         lines.append(f"\n{note}")
     toggle = (Btn("⏹ Вимкнути", callback_data=f"act:stop:{name}") if i["enabled"]
               else Btn("▶️ Увімкнути", callback_data=f"act:start:{name}"))
-    kb = InlineKeyboardMarkup([
-        [toggle, Btn("🔁 Перезапустити", callback_data=f"act:restart:{name}")],
-        [Btn("📜 Лог", callback_data=f"act:log:{name}"), Btn("🔄 Оновити", callback_data=f"bot:{name}")],
-        [Btn("⬅️ Усі боти", callback_data="bots")],
-    ])
-    return "\n".join(lines), kb
+    rows = [[toggle, Btn("🔁 Перезапустити", callback_data=f"act:restart:{name}")]]
+    if k != "other":
+        rows.append([Btn("⬇️ Оновити версію", callback_data=f"act:update:{name}"),
+                     Btn("⏪ Відкат", callback_data=f"act:rollback:{name}")])
+        rows.append([Btn(f"Автооновлення: {'✅' if manager.autoupdate_on(name) else '❌'}",
+                         callback_data=f"act:auto:{name}")])
+    rows.append([Btn("📜 Лог", callback_data=f"act:log:{name}"), Btn("🚫 Бани", callback_data=f"bans:{name}")])
+    if link(m):
+        rows.append([Btn(f"🔗 Відкрити @{m['username']}", url=link(m))])
+    rows.append([Btn("🔃 Стан", callback_data=f"bot:{name}"), Btn("⬅️ Усі боти", callback_data="bots")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
 async def bots_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         return await deny(update)
-    text, kb = bots_view()
-    await update.effective_message.reply_html(text, reply_markup=kb)
+    text, kb = await bots_view()
+    await update.effective_message.reply_html(text, reply_markup=kb, disable_web_page_preview=True)
 
 
-async def edit(q, text: str, kb: InlineKeyboardMarkup) -> None:
+async def edit(q, text: str, kb: InlineKeyboardMarkup | None) -> None:
     try:
-        await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
     except telegram.error.BadRequest as ex:
         if "not modified" not in str(ex):
             raise
 
 
+_locks: dict[str, asyncio.Lock] = collections.defaultdict(asyncio.Lock)
+
+
+async def long_op(q, name: str, title: str, coro_fn, after=None) -> None:
+    """Оновлення/відкат: показує «⏳», виконує, показує результат у картці."""
+    lock = _locks[name]
+    if lock.locked():
+        return await q.answer("Уже виконується, зачекайте", show_alert=True)
+    await q.answer()
+    async with lock:
+        await edit(q, *(await card_view(name, f"⏳ {title}…")))
+        try:
+            result = await coro_fn()
+            if after:
+                after()
+            note = f"✅ {title}: {e(result)}"
+            if name == SELF:
+                note += "\nЯ перезапускаюсь, за кілька секунд відповім знову."
+        except Exception as ex:
+            log.exception("%s %s", title, name)
+            note = f"❌ {title}: {e(ex)}"
+        await edit(q, *(await card_view(name, note)))
+
+
 async def on_admin_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     if not is_admin(update):
-        return await q.answer("⛔ Лише для адміністратора", show_alert=True)
+        return await deny(update)
     data = q.data or ""
     if data == "bots":
         await q.answer()
-        return await edit(q, *bots_view())
+        return await edit(q, *(await bots_view()))
     if data.startswith("bot:"):
         name = data[4:]
         if not manager.exists(name):
             return await q.answer("Такого бота вже немає", show_alert=True)
         await q.answer()
-        return await edit(q, *card_view(name))
+        return await edit(q, *(await card_view(name)))
+    if data.startswith("rbt:"):
+        name = data[4:]
+        return await long_op(q, name, "Відкат шаблону", lambda: manager.template_rollback(name),
+                             after=lambda: manager.set_autoupdate(name, False))
+    if data.startswith("rb:"):
+        _, name, sha = data.split(":", 2)
+        if not manager.exists(name):
+            return await q.answer("Такого бота вже немає", show_alert=True)
+        manager.set_autoupdate(name, False)  # інакше runner за хвилину поверне новішу версію
+        return await long_op(q, name, f"Відкат до {sha[:7]}", lambda: manager.git_checkout(name, sha))
     _, action, name = data.split(":", 2)
     if not manager.exists(name):
         return await q.answer("Такого бота вже немає", show_alert=True)
@@ -150,21 +340,62 @@ async def on_admin_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             text = text[-3900:]
             text = text[text.find("\n") + 1:] or text
         return await q.message.reply_html(f"<b>{e(name)}</b>\n<pre>{text}</pre>")
+    if action == "update":
+        return await long_op(q, name, "Оновлення", lambda: manager.update(name))
+    if action == "rollback":
+        return await rollback_menu(q, name)
+    if action == "auto":
+        on = not manager.autoupdate_on(name)
+        manager.set_autoupdate(name, on)
+        if not on:
+            note = "❌ Автооновлення вимкнено."
+        elif manager.kind(name) == "git":
+            note = "✅ Автооновлення увімкнено: runner підтягне новий коміт протягом хвилини."
+        else:
+            note = ("✅ Автооновлення увімкнено: бот оновиться з шаблону, коли оновиться адмін-бот. "
+                    "Зараз — кнопка «⬇️ Оновити версію».")
+        await q.answer()
+        return await edit(q, *(await card_view(name, note)))
     if action == "stop":
         if name == SELF:
             return await q.answer("Не можу вимкнути сам себе: тоді керувати буде нічим.", show_alert=True)
         manager.disable(name)
-        note = "⏹ Вимикаю… Оновіть картку за кілька секунд."
+        note = "⏹ Вимикаю… Натисніть «🔃 Стан» за кілька секунд."
     elif action == "start":
         manager.enable(name)
-        note = "▶️ Вмикаю… Оновіть картку за кілька секунд."
+        note = "▶️ Вмикаю… Натисніть «🔃 Стан» за кілька секунд."
     elif action == "restart":
         manager.restart(name)
         note = "🔁 Перезапускаю…" + (" Я зараз зникну на кілька секунд." if name == SELF else "")
     else:
         return await q.answer()
     await q.answer(note.split("…")[0])
-    await edit(q, *card_view(name, note))
+    await edit(q, *(await card_view(name, note)))
+
+
+async def rollback_menu(q, name: str) -> None:
+    k = manager.kind(name)
+    back = [Btn("⬅️ Назад", callback_data=f"bot:{name}")]
+    if k == "template":
+        if not manager.can_template_rollback(name):
+            return await q.answer("Немає попередньої версії: бот ще не оновлювався.", show_alert=True)
+        await q.answer()
+        return await edit(q, f"⏪ <b>{e(name)}</b>: повернути файли, що були до останнього оновлення "
+                             "шаблону? Автооновлення вимкнеться.",
+                          InlineKeyboardMarkup([[Btn("⏪ Так, відкотити", callback_data=f"rbt:{name}")], back]))
+    await q.answer("Отримую історію з GitHub…")
+    try:
+        commits, head = await manager.git_history(name)
+    except Exception as ex:
+        return await edit(q, f"❌ Не вдалося отримати історію: {e(ex)}", InlineKeyboardMarkup([back]))
+    rows = []
+    for sha, subject, when in commits:
+        mark = "✓ " if sha == head else ""
+        rows.append([Btn(f"{mark}{sha[:7]} · {when} · {subject}"[:60], callback_data=f"rb:{name}:{sha[:12]}")])
+    rows.append(back)
+    await edit(q, f"⏪ <b>{e(name)}</b>: на яку версію повернутись? ✓ — поточна.\n"
+                  "Автооновлення вимкнеться, щоб runner не повернув новішу версію; "
+                  "увімкнути назад — у картці бота.", InlineKeyboardMarkup(rows))
 
 
 # ---------- /stats ----------
@@ -174,13 +405,14 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return await deny(update)
     status = manager.read_status()
     names = manager.list_bots()
+    titles = hub.titles()
     disk = shutil.disk_usage(manager.BOTS_DIR if os.path.isdir(manager.BOTS_DIR) else "/")
     running = 0
     blocks = []
     for n in names:
         i = manager.info(n, status)
         running += i["state"] == "running"
-        line = f"{manager.STATE_ICONS.get(i['state'], '❔')} <b>{e(n)}</b>"
+        line = f"{manager.STATE_ICONS.get(i['state'], '❔')} <b>{e(titles.get(n, n))}</b>"
         if i["since"]:
             line += f" · {manager.fmt_duration(time.time() - i['since'])}"
         if i["restarts"]:
@@ -195,16 +427,150 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception as ex:
             log.warning("usage_stats(%s): %s", n, ex)
         blocks.append(line)
+    bans = len(hub.list_bans())
     head = (f"<b>Статистика</b>\nБотів: {len(names)}, працює: {running}"
             f"{'' if status else ' (runner не відповідає)'}\n"
-            f"💾 Вільно: {disk.free / 2**30:.1f} з {disk.total / 2**30:.1f} ГБ")
+            f"💾 Вільно: {disk.free / 2**30:.1f} з {disk.total / 2**30:.1f} ГБ\n"
+            f"🚫 Банів: {bans}")
     text = head + "\n\n" + "\n\n".join(blocks)
     await update.effective_message.reply_html(text[:4000])
 
 
-# ---------- /newbot ----------
+# ---------- бани ----------
 
-NAME, TOKEN = range(2)
+def ban_label(r) -> str:
+    return hub.user_name(r["user_id"]) or str(r["user_id"])
+
+
+async def bans_view(scope: str | None) -> tuple[str, InlineKeyboardMarkup]:
+    """scope=None — усі бани; scope=бот — бани цього бота і мережеві."""
+    titles = hub.titles()
+    rows_db = hub.list_bans(scope)
+    where = "в усій мережі та в окремих ботах" if scope is None else f"у «{titles.get(scope, scope)}»"
+    lines = [f"🚫 <b>Бани {e(where)}</b>"]
+    if not rows_db:
+        lines.append("Нікого не заблоковано.")
+    rows = []
+    for r in rows_db[:40]:
+        place = "усюди" if r["bot"] == hub.ALL else titles.get(r["bot"], r["bot"])
+        name = ban_label(r)
+        lines.append(f"• {e(name)} (<code>{r['user_id']}</code>) — {e(place)}")
+        rows.append([Btn(f"✅ Розбанити {name} ({place})"[:60],
+                         callback_data=f"unban:{r['bot']}:{r['user_id']}")])
+    if scope is not None:
+        rows.append([Btn(f"➕ Бан у «{titles.get(scope, scope)}»"[:60], callback_data=f"banadd:{scope}")])
+    rows.append([Btn("➕ Бан у всій мережі", callback_data="banadd:*")])
+    if scope is not None:
+        rows.append([Btn("⬅️ До бота", callback_data=f"bot:{scope}")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def bans_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return await deny(update)
+    text, kb = await bans_view(None)
+    await update.effective_message.reply_html(text, reply_markup=kb)
+
+
+async def do_ban(bot: str, uid: int, by: int) -> str:
+    if uid in OWNERS:
+        return "Власника забанити не можна."
+    await asyncio.to_thread(hub.ban, bot, uid, by)
+    titles = hub.titles()
+    place = "в усій мережі" if bot == hub.ALL else f"у «{titles.get(bot, bot)}»"
+    name = hub.user_name(uid) or uid
+    return f"🚫 {name} заблоковано {place}."
+
+
+async def on_bans_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not is_admin(update):
+        return await deny(update)
+    data = q.data or ""
+    if data.startswith("bans:"):
+        await q.answer()
+        return await edit(q, *(await bans_view(data[5:])))
+    if data.startswith("unban:"):
+        _, bot, uid = data.split(":", 2)
+        await asyncio.to_thread(hub.unban, bot, int(uid))
+        await q.answer("✅ Розбанено")
+        return await edit(q, *(await bans_view(None if bot == hub.ALL else bot)))
+    if data.startswith("ban:"):  # кнопка під зверненням або запитом доступу
+        _, bot, uid = data.split(":", 2)
+        text = await do_ban(bot, int(uid), update.effective_user.id)
+        await q.answer(text, show_alert=True)
+        try:
+            await q.message.reply_text(text)
+        except TelegramError:
+            pass
+
+
+# ---------- білий список ----------
+
+async def access_view() -> tuple[str, InlineKeyboardMarkup]:
+    lines = ["👥 <b>Білий список адмін-бота</b>",
+             "Власники (з .env): " + ", ".join(f"<code>{o}</code>" for o in sorted(OWNERS))]
+    rows = []
+    admins = hub.admins()
+    if not admins:
+        lines.append("Інших користувачів немає.")
+    for r in admins:
+        name = r["name"] or str(r["user_id"])
+        lines.append(f"• {e(name)} (<code>{r['user_id']}</code>)")
+        rows.append([Btn(f"❌ Прибрати {name}"[:60], callback_data=f"accdel:{r['user_id']}")])
+    with hub.connect() as con:
+        reqs = con.execute("SELECT * FROM access_requests ORDER BY created DESC LIMIT 10").fetchall()
+    if reqs:
+        lines.append("\n<b>Запити доступу:</b>")
+    for r in reqs:
+        lines.append(f"• {e(r['name'])} (<code>{r['user_id']}</code>)")
+        rows.append([Btn(f"✅ Дозволити {r['name']}"[:60], callback_data=f"accok:{r['user_id']}")])
+    rows.append([Btn("➕ Додати за ID", callback_data="accadd")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def access_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_owner(update.effective_user.id):
+        return await deny(update, owner_only=True)
+    text, kb = await access_view()
+    await update.effective_message.reply_html(text, reply_markup=kb)
+
+
+async def grant(context: ContextTypes.DEFAULT_TYPE, uid: int, name: str | None) -> None:
+    await asyncio.to_thread(hub.add_admin, uid, name)
+    try:
+        await context.bot.set_my_commands(admin_commands(), scope=BotCommandScopeChat(uid))
+        await context.bot.send_message(uid, "✅ Вам надали доступ до адмін-бота.", reply_markup=menu_kb(uid))
+    except TelegramError as ex:
+        log.info("Новий адмін %s: %s", uid, ex)
+
+
+async def on_access_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not is_owner(update.effective_user.id):
+        return await deny(update, owner_only=True)
+    data = q.data or ""
+    if data.startswith("accok:"):
+        uid = int(data[6:])
+        with hub.connect() as con:
+            r = con.execute("SELECT name FROM access_requests WHERE user_id = ?", (uid,)).fetchone()
+        await grant(context, uid, r["name"] if r else hub.user_name(uid))
+        await q.answer("✅ Доступ надано")
+    elif data.startswith("accdel:"):
+        uid = int(data[7:])
+        await asyncio.to_thread(hub.remove_admin, uid)
+        try:
+            await context.bot.delete_my_commands(scope=BotCommandScopeChat(uid))
+        except TelegramError:
+            pass
+        await q.answer("Прибрано")
+    await edit(q, *(await access_view()))
+
+
+# ---------- діалоги: новий бот, бан за ID, доступ за ID ----------
+
+NB_TITLE, NB_TOKEN, BAN_ID, ACC_ID = range(4)
+TEXT_IN = filters.TEXT & ~filters.COMMAND & ~MENU
 
 
 async def newbot_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -214,24 +580,26 @@ async def newbot_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     if update.callback_query:
         await update.callback_query.answer()
     await update.effective_message.reply_text(
-        "🆕 Як назвати бота? Це назва теки на телефоні: латиниця в нижньому регістрі, цифри, - і _ "
-        "(наприклад, shop_bot).\n/cancel — скасувати.")
-    return NAME
+        "🆕 Як назвати бота? Можна кирилицею, до 40 символів (наприклад, «Магазин квітів»).\n"
+        "/cancel — скасувати.")
+    return NB_TITLE
 
 
-async def newbot_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    name = update.effective_message.text.strip()
-    if not manager.NAME_RE.match(name):
-        await update.effective_message.reply_text("Лише a-z, 0-9, - і _, до 41 символу. Спробуйте ще:")
-        return NAME
-    if manager.exists(name):
+async def newbot_title(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    title = " ".join(update.effective_message.text.split())
+    if not 1 <= len(title) <= 40:
+        await update.effective_message.reply_text("Назва має бути від 1 до 40 символів. Спробуйте ще:")
+        return NB_TITLE
+    if title in hub.titles().values() or manager.exists(title):
         await update.effective_message.reply_text("Бот із такою назвою вже є. Інша назва:")
-        return NAME
-    context.user_data["newbot"] = name
-    await update.effective_message.reply_text(
-        f"Назва: {name}\n\nТепер надішліть токен від @BotFather (/newbot там). "
+        return NB_TITLE
+    slug = manager.free_slug(title)
+    context.user_data["newbot"] = (title, slug)
+    await update.effective_message.reply_html(
+        f"Назва: <b>{e(title)}</b> (тека на телефоні: <code>{slug}</code>)\n\n"
+        "Тепер надішліть токен від @BotFather (/newbot там). "
         "Повідомлення з токеном я одразу видалю з чату.")
-    return TOKEN
+    return NB_TOKEN
 
 
 async def newbot_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -244,67 +612,172 @@ async def newbot_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     chat = update.effective_chat
     if not manager.TOKEN_RE.match(token):
         await chat.send_message("Це не схоже на токен (має вигляд 123456:ABC…). Надішліть ще раз або /cancel.")
-        return TOKEN
+        return NB_TOKEN
     owner = manager.token_owner(token)
     if owner:
         await chat.send_message(f"Цей токен уже використовує бот «{owner}». Інший токен або /cancel.")
-        return TOKEN
+        return NB_TOKEN
     try:
         async with telegram.Bot(token) as b:
             me = await b.get_me()
     except telegram.error.InvalidToken:
         await chat.send_message("Telegram не прийняв токен. Перевірте його й надішліть ще раз або /cancel.")
-        return TOKEN
+        return NB_TOKEN
     except TelegramError as ex:
         await chat.send_message(f"Не вдалося перевірити токен: {ex}. Спробуйте ще раз або /cancel.")
-        return TOKEN
-    name = context.user_data.pop("newbot")
-    if manager.exists(name):
-        await chat.send_message("Поки ми говорили, бот із такою назвою з'явився. Почніть знову: /newbot")
-        return ConversationHandler.END
+        return NB_TOKEN
+    title, slug = context.user_data.pop("newbot")
+    if manager.exists(slug):
+        slug = manager.free_slug(title)
     try:
-        manager.create(name, token, {"ADMIN_ID": ",".join(map(str, sorted(ADMINS))),
+        manager.create(slug, token, {"ADMIN_ID": ",".join(map(str, sorted(OWNERS))),
                                      "TZ": os.environ.get("TZ", "Europe/Kyiv")})
+        await asyncio.to_thread(hub.set_bot_meta, slug, title, me.username)
     except OSError as ex:
         await chat.send_message(f"❌ Не вдалося створити теку: {ex}")
         return ConversationHandler.END
     status = await chat.send_message(
-        f"✅ Токен від @{me.username}. Створив «{name}», ставлю залежності (це може зайняти "
+        f"✅ Токен від @{me.username}. Створив «{title}», ставлю залежності (це може зайняти "
         "кілька хвилин)…")
-    context.application.create_task(finish_newbot(name, me.username, status), update=update)
+    context.application.create_task(finish_newbot(slug, title, me.username, status), update=update)
     return ConversationHandler.END
 
 
-async def finish_newbot(name: str, username: str, status_msg) -> None:
-    ok, out = await manager.install(name)
+async def finish_newbot(slug: str, title: str, username: str, status_msg) -> None:
+    ok, out = await manager.install(slug)
     if not ok:
         await status_msg.edit_text(
-            f"❌ «{name}»: не вдалося встановити залежності. Бот створено, але вимкнено.\n\n"
+            f"❌ «{title}»: не вдалося встановити залежності. Бот створено, але вимкнено.\n\n"
             f"{out[-3000:]}")
         return
-    manager.enable(name)
+    manager.enable(slug)
     await status_msg.edit_text(
-        f"🚀 Бот @{username} («{name}») створено й запускаю. За кілька секунд він має "
-        f"відповісти на /start.\nКерування: /bots")
+        f"🚀 Бот «{title}» (@{username}) створено й запускаю. За кілька секунд він має "
+        f"відповісти на /start: https://t.me/{username}\nКерування: «{B_BOTS}».")
 
 
-async def newbot_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.pop("newbot", None)
-    await update.effective_message.reply_text("Скасовано.")
+def id_from_message(msg) -> tuple[int | None, str | None]:
+    """ID користувача з тексту (число) або з пересланого повідомлення."""
+    origin = msg.forward_origin
+    if isinstance(origin, MessageOriginUser):
+        return origin.sender_user.id, who(origin.sender_user)
+    if origin is not None:
+        return None, None
+    text = (msg.text or "").strip()
+    return (int(text), None) if text.isdigit() else (None, None)
+
+
+ASK_ID = ("Надішліть числовий ID користувача або перешліть сюди будь-яке його повідомлення.\n"
+          "/cancel — скасувати.")
+BAD_ID = ("Не бачу ID. Надішліть число або перешліть повідомлення (якщо користувач приховав "
+          "пересилання — лише число). /cancel — скасувати.")
+
+
+async def ban_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    if not is_admin(update):
+        await deny(update)
+        return ConversationHandler.END
+    scope = q.data.split(":", 1)[1]
+    context.user_data["ban_scope"] = scope
+    await q.answer()
+    place = "в усій мережі" if scope == hub.ALL else f"у «{hub.titles().get(scope, scope)}»"
+    await q.message.reply_text(f"🚫 Бан {place}. {ASK_ID}")
+    return BAN_ID
+
+
+async def ban_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    uid, name = id_from_message(update.effective_message)
+    if uid is None:
+        await update.effective_message.reply_text(BAD_ID)
+        return BAN_ID
+    if name:
+        await asyncio.to_thread(hub.remember_name, uid, name)
+    scope = context.user_data.pop("ban_scope", hub.ALL)
+    await update.effective_message.reply_text(await do_ban(scope, uid, update.effective_user.id))
+    text, kb = await bans_view(None if scope == hub.ALL else scope)
+    await update.effective_message.reply_html(text, reply_markup=kb)
     return ConversationHandler.END
+
+
+async def acc_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not is_owner(update.effective_user.id):
+        await deny(update, owner_only=True)
+        return ConversationHandler.END
+    await update.callback_query.answer()
+    await update.effective_message.reply_text(f"👥 Додати в білий список. {ASK_ID}")
+    return ACC_ID
+
+
+async def acc_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    uid, name = id_from_message(update.effective_message)
+    if uid is None:
+        await update.effective_message.reply_text(BAD_ID)
+        return ACC_ID
+    await grant(context, uid, name or hub.user_name(uid))
+    await update.effective_message.reply_text(f"✅ {name or uid} тепер має доступ.")
+    text, kb = await access_view()
+    await update.effective_message.reply_html(text, reply_markup=kb)
+    return ConversationHandler.END
+
+
+async def conv_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    for k in ("newbot", "ban_scope"):
+        context.user_data.pop(k, None)
+    await update.effective_message.reply_text("Скасовано.", reply_markup=menu_kb(update.effective_user.id))
+    return ConversationHandler.END
+
+
+async def menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопка меню: і поза діалогом, і посеред нього (тоді діалог скасовується)."""
+    text = update.effective_message.text
+    for k in ("newbot", "ban_scope"):
+        context.user_data.pop(k, None)
+    if text == B_NEW:
+        return await newbot_start(update, context)
+    if text == B_BOTS:
+        await bots_cmd(update, context)
+    elif text == B_STATS:
+        await stats_cmd(update, context)
+    elif text == B_BANS:
+        await bans_cmd(update, context)
+    elif text == B_ACCESS:
+        await access_cmd(update, context)
+    elif text == B_HELP and _help_handler:
+        await _help_handler(update, context)
+    return ConversationHandler.END
+
+
+_help_handler = None
+EXTRA_COMMANDS: list[tuple[str, str]] = []  # команди самого бота (bot.py), додаються в меню адмінів
+
+
+def admin_commands() -> list[tuple[str, str]]:
+    return COMMANDS + EXTRA_COMMANDS
 
 
 # ---------- підтримка ----------
 
 async def forward_tickets(app: Application) -> None:
-    for t in await asyncio.to_thread(hub.pending_tickets):
-        text = (f"🆘 <b>{e(t['bot'])}</b> · {e(t['user_name'] or '?')} "
+    pending = await asyncio.to_thread(hub.pending_tickets)
+    if not pending:
+        return
+    titles = await asyncio.to_thread(hub.titles)
+    recipients = await asyncio.to_thread(admin_ids)
+    for t in pending:
+        title = titles.get(t["bot"], t["bot"])
+        text = (f"🆘 <b>{e(title)}</b> · {e(t['user_name'] or '?')} "
                 f"(<code>{t['user_id']}</code>)\n\n{e(t['text'])}\n\n"
                 "<i>Відповідайте реплаєм на це повідомлення.</i>")
+        kb = None
+        if t["user_id"]:
+            kb = InlineKeyboardMarkup([[
+                Btn(f"🚫 Бан у «{title}»"[:40], callback_data=f"ban:{t['bot']}:{t['user_id']}"),
+                Btn("⛔ Бан у мережі", callback_data=f"ban:*:{t['user_id']}")]])
         sent = []
-        for admin in ADMINS:
+        for admin in recipients:
             try:
-                m = await app.bot.send_message(admin, text[:4000], parse_mode="HTML")
+                m = await app.bot.send_message(admin, text[:4000], parse_mode="HTML", reply_markup=kb)
                 sent.append((admin, m.message_id))
             except TelegramError as ex:
                 log.warning("Не вдалося переслати звернення %s адміну %s: %s", t["id"], admin, ex)
@@ -321,12 +794,43 @@ async def support_loop(app: Application) -> None:
         await asyncio.sleep(SUPPORT_POLL)
 
 
+async def auto_update_templates(app: Application) -> None:
+    """При старті адмін-бота: шаблонні боти з автооновленням отримують свіжий шаблон."""
+    done = []
+    latest = manager.template_version()
+    for n in manager.list_bots():
+        if (manager.kind(n) == "template" and manager.autoupdate_on(n)
+                and manager.bot_template_version(n) != latest):
+            try:
+                done.append(f"✅ {n}: {await manager.template_update(n)}")
+            except Exception as ex:
+                log.exception("auto_update_templates %s", n)
+                done.append(f"❌ {n}: {ex}")
+    if done:
+        for a in OWNERS:
+            try:
+                await app.bot.send_message(a, "🔄 Автооновлення ботів із шаблону:\n" + "\n".join(done))
+            except TelegramError as ex:
+                log.warning("auto_update_templates notify: %s", ex)
+
+
 _bg: list[asyncio.Task] = []
 
 
-def start_background(app: Application) -> None:
-    if ADMINS:
+async def on_start(app: Application) -> None:
+    """post_init: команди меню адмінам, username цього бота, фонові задачі."""
+    for a in OWNERS | {r["user_id"] for r in hub.admins()}:
+        try:
+            await app.bot.set_my_commands(admin_commands(), scope=BotCommandScopeChat(a))
+        except TelegramError as ex:
+            log.warning("set_my_commands для адміна %s: %s", a, ex)
+    try:
+        hub.set_bot_meta(SELF, None, app.bot.username)
+    except Exception as ex:
+        log.warning("set_bot_meta: %s", ex)
+    if OWNERS:
         _bg.append(asyncio.create_task(support_loop(app)))
+    _bg.append(asyncio.create_task(auto_update_templates(app)))
 
 
 async def stop_background(app: Application) -> None:
@@ -358,18 +862,34 @@ async def try_support_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     return True
 
 
-def register(app: Application) -> None:
-    # Кнопка «➕ Новий бот» лише починає діалог, далі йде текст, тож per_message не потрібен.
+def register(app: Application, help_handler=None) -> None:
+    """Реєструє guard (group=-2), діалоги, меню й кнопки. help_handler — для кнопки «Допомога»."""
+    global _help_handler
+    _help_handler = help_handler
+    # Діалоги починаються й кнопками; далі йде текст, тож per_message не потрібен.
     warnings.filterwarnings("ignore", message="If 'per_message=False'", category=PTBUserWarning)
+    app.add_handler(TypeHandler(Update, guard), group=-2)
     app.add_handler(ConversationHandler(
         entry_points=[CommandHandler("newbot", newbot_start),
-                      CallbackQueryHandler(newbot_start, pattern=r"^newbot$")],
+                      MessageHandler(filters.Text([B_NEW]), newbot_start),
+                      CallbackQueryHandler(newbot_start, pattern=r"^newbot$"),
+                      CallbackQueryHandler(ban_start, pattern=r"^banadd:"),
+                      CallbackQueryHandler(acc_start, pattern=r"^accadd$")],
         states={
-            NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, newbot_name)],
-            TOKEN: [MessageHandler(filters.TEXT & ~filters.COMMAND, newbot_token)],
+            NB_TITLE: [MessageHandler(TEXT_IN, newbot_title)],
+            NB_TOKEN: [MessageHandler(TEXT_IN, newbot_token)],
+            BAN_ID: [MessageHandler((TEXT_IN | filters.FORWARDED) & ~MENU, ban_id)],
+            ACC_ID: [MessageHandler((TEXT_IN | filters.FORWARDED) & ~MENU, acc_id)],
         },
-        fallbacks=[CommandHandler("cancel", newbot_cancel)],
+        fallbacks=[CommandHandler("cancel", conv_cancel), MessageHandler(MENU, menu_button)],
+        allow_reentry=True,
     ))
+    app.add_handler(MessageHandler(MENU, menu_button))
+    app.add_handler(CommandHandler("menu", menu_cmd))
     app.add_handler(CommandHandler("bots", bots_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
-    app.add_handler(CallbackQueryHandler(on_admin_button, pattern=r"^(bots$|bot:|act:)"))
+    app.add_handler(CommandHandler("bans", bans_cmd))
+    app.add_handler(CommandHandler("access", access_cmd))
+    app.add_handler(CallbackQueryHandler(on_admin_button, pattern=r"^(bots$|bot:|act:|rb:|rbt:)"))
+    app.add_handler(CallbackQueryHandler(on_bans_button, pattern=r"^(bans:|unban:|ban:)"))
+    app.add_handler(CallbackQueryHandler(on_access_button, pattern=r"^(accok:|accdel:)"))

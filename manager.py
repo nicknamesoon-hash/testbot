@@ -1,9 +1,14 @@
 """Керування ботами, якими опікується runner у BOTS_DIR (/root/bots на телефоні).
 
 Працює з тими самими файлами-прапорцями, що й runner та botctl (див. infra/runner.py):
-.disabled — бот вимкнено, .restart — перезапустити, .status.json — стан від runner.
+.disabled — бот вимкнено, .restart — перезапустити, .status.json — стан від runner,
+.autoupdate — автооновлення (git-ботів оновлює runner, шаблонних — адмін-бот при старті).
+
+Види ботів: "git" (тека — git-клон, як testbot), "template" (створений із templates/py,
+без git; поряд лежить .template_version), "other" (усе інше: лише старт/стоп/перезапуск).
 """
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -147,12 +152,13 @@ def last_error(name: str) -> str | None:
 
 
 def create(name: str, token: str, extra_env: dict[str, str]) -> str:
-    """Створює теку бота з шаблону (вимкненим). Залежності ставить install()."""
+    """Створює теку бота з шаблону (вимкненим, з автооновленням). Залежності ставить install()."""
     d = bot_dir(name)
     os.makedirs(BOTS_DIR, exist_ok=True)
-    shutil.copytree(TEMPLATE, d, ignore=shutil.ignore_patterns("__pycache__", ".venv", "data"))
-    shutil.copy2(os.path.join(HERE, "hub.py"), os.path.join(d, "hub.py"))
+    os.makedirs(d)
+    _copy_template(d)
     _touch(os.path.join(d, ".disabled"))
+    _touch(os.path.join(d, ".autoupdate"))
     env_path = os.path.join(d, ".env")
     fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -205,3 +211,246 @@ def fmt_size(n: int) -> str:
             return f"{n:.0f} {unit}"
         n /= 1024
     return f"{n:.1f} ГБ"
+
+
+# ---------- назви кирилицею ----------
+
+_TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "h", "ґ": "g", "д": "d", "е": "e", "є": "ie", "ж": "zh",
+    "з": "z", "и": "y", "і": "i", "ї": "i", "й": "i", "к": "k", "л": "l", "м": "m", "н": "n",
+    "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh", "ц": "ts",
+    "ч": "ch", "ш": "sh", "щ": "shch", "ь": "", "ю": "iu", "я": "ia", "ё": "e", "ы": "y",
+    "э": "e", "ъ": "", "'": "", "’": "", "ʼ": "",
+}
+SLUG_MAX = 30  # щоб назва вміщалась у callback_data кнопок (64 байти)
+
+
+def slugify(title: str) -> str:
+    """Назва теки з назви бота будь-якою мовою: «Мій Магазин» → «mii-mahazyn»."""
+    s = "".join(_TRANSLIT.get(c, c) for c in title.lower())
+    s = re.sub(r"[^a-z0-9_]+", "-", s).strip("-_")[:SLUG_MAX].strip("-_")
+    return s or "bot"
+
+
+def free_slug(title: str) -> str:
+    base = slugify(title)
+    slug, i = base, 2
+    while exists(slug) or not NAME_RE.match(slug):
+        slug = f"{base[:SLUG_MAX - 3]}-{i}"
+        i += 1
+    return slug
+
+
+# ---------- види ботів ----------
+
+def kind(name: str) -> str:
+    d = bot_dir(name)
+    if os.path.isdir(os.path.join(d, ".git")):
+        return "git"
+    if os.path.exists(os.path.join(d, ".template_version")) or os.path.isfile(os.path.join(d, "hub.py")):
+        return "template"
+    return "other"
+
+
+def autoupdate_on(name: str) -> bool:
+    return os.path.exists(os.path.join(bot_dir(name), ".autoupdate"))
+
+
+def set_autoupdate(name: str, on: bool) -> None:
+    p = os.path.join(bot_dir(name), ".autoupdate")
+    if on:
+        _touch(p)
+    else:
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+
+
+async def run(cmd: list[str], cwd: str, timeout: int = 120) -> tuple[int, str]:
+    try:
+        p = await asyncio.create_subprocess_exec(
+            *cmd, cwd=cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await asyncio.wait_for(p.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        p.kill()
+        return 124, f"{cmd[0]}: тайм-аут {timeout} с"
+    except OSError as e:
+        return 127, str(e)
+    return p.returncode, out.decode("utf-8", "replace").strip()
+
+
+async def install_any(name: str) -> tuple[bool, str]:
+    """Залежності будь-якого бота: через botctl (уміє й Node), якщо він є, інакше venv + pip."""
+    botctl = "/usr/local/bin/botctl"
+    if os.access(botctl, os.X_OK):
+        code, out = await run([botctl, "install", name], bot_dir(name), timeout=900)
+        return code == 0, out[-2500:]
+    return await install(name)
+
+
+DEP_FILES = ("requirements.txt", "pyproject.toml", "package.json", "package-lock.json")
+
+
+# ---------- git-боти ----------
+
+async def git(name: str, *args: str, timeout: int = 120) -> tuple[int, str]:
+    return await run(["git", *args], bot_dir(name), timeout)
+
+
+async def git_current(name: str) -> str:
+    code, out = await git(name, "log", "-1", "--format=%h %s (%cr)")
+    return out if code == 0 else "?"
+
+
+async def git_fetch(name: str, depth: int = 15) -> tuple[bool, str]:
+    """Тягне останні коміти гілки бота. Повертає (успіх, помилка)."""
+    _, branch = await git(name, "rev-parse", "--abbrev-ref", "HEAD")
+    code, out = await git(name, "fetch", "--depth", str(depth), "origin", branch or "main")
+    return code == 0, out[-500:]
+
+
+async def git_history(name: str, n: int = 8) -> tuple[list[tuple[str, str, str]], str]:
+    """Останні n комітів гілки на GitHub: [(sha, тема, коли)], поточний sha."""
+    ok, err = await git_fetch(name)
+    if not ok:
+        raise RuntimeError(err)
+    _, out = await git(name, "log", f"-{n}", "--format=%H\x1f%s\x1f%cr", "FETCH_HEAD")
+    _, head = await git(name, "rev-parse", "HEAD")
+    commits = [tuple(line.split("\x1f", 2)) for line in out.splitlines() if line.count("\x1f") == 2]
+    return commits, head
+
+
+async def git_checkout(name: str, target: str) -> str:
+    """Переводить бота на коміт target (sha або FETCH_HEAD), ставить залежності, якщо вони
+    змінились, і перезапускає. Повертає опис для адміна; кидає RuntimeError при помилці."""
+    _, old = await git(name, "rev-parse", "HEAD")
+    code, new = await git(name, "rev-parse", target)
+    if code != 0:
+        raise RuntimeError(f"коміт {target[:7]} не знайдено")
+    if old == new:
+        return f"Уже на {new[:7]}, нічого не змінено."
+    _, changed = await git(name, "diff", "--name-only", old, new)
+    code, out = await git(name, "reset", "--hard", new)
+    if code != 0:
+        raise RuntimeError(out[-1000:])
+    note = ""
+    if any(os.path.basename(f) in DEP_FILES for f in changed.split()):
+        ok, out = await install_any(name)
+        note = "\nЗалежності оновлено." if ok else f"\n⚠️ Залежності не встановились:\n{out[-1500:]}"
+    restart(name)
+    return f"{old[:7]} → {await git_current(name)}{note}"
+
+
+async def git_update(name: str) -> str:
+    ok, err = await git_fetch(name, depth=1)
+    if not ok:
+        raise RuntimeError(f"git fetch: {err}")
+    return await git_checkout(name, "FETCH_HEAD")
+
+
+# ---------- шаблонні боти ----------
+
+def _template_files() -> list[tuple[str, str]]:
+    """(звідки, куди відносно теки бота) для всіх файлів шаблону + hub.py."""
+    files = []
+    for root, dirs, names in os.walk(TEMPLATE):
+        dirs[:] = [x for x in dirs if x not in ("__pycache__", ".venv", "data")]
+        for n in names:
+            src = os.path.join(root, n)
+            files.append((src, os.path.relpath(src, TEMPLATE)))
+    files.append((os.path.join(HERE, "hub.py"), "hub.py"))
+    return sorted(files, key=lambda f: f[1])
+
+
+def template_version() -> str:
+    h = hashlib.sha1()
+    for src, rel in _template_files():
+        h.update(rel.encode())
+        with open(src, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()[:10]
+
+
+def bot_template_version(name: str) -> str | None:
+    try:
+        with open(os.path.join(bot_dir(name), ".template_version"), encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _copy_template(d: str) -> None:
+    for src, rel in _template_files():
+        dst = os.path.join(d, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+    with open(os.path.join(d, ".template_version"), "w", encoding="utf-8") as f:
+        f.write(template_version())
+
+
+def _read(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+async def template_update(name: str) -> str:
+    """Копіює свіжий шаблон у бота (старі файли — у .prev/ для відкату) і перезапускає."""
+    d = bot_dir(name)
+    new_v = template_version()
+    old_v = bot_template_version(name)
+    if old_v == new_v:
+        return f"Уже остання версія шаблону ({new_v[:7]})."
+    prev = os.path.join(d, ".prev")
+    shutil.rmtree(prev, ignore_errors=True)
+    os.makedirs(prev)
+    old_req = _read(os.path.join(d, "requirements.txt"))
+    for _, rel in _template_files() + [("", ".template_version")]:
+        if os.path.exists(os.path.join(d, rel)):
+            os.makedirs(os.path.dirname(os.path.join(prev, rel)), exist_ok=True)
+            shutil.copy2(os.path.join(d, rel), os.path.join(prev, rel))
+    _copy_template(d)
+    note = ""
+    if _read(os.path.join(d, "requirements.txt")) != old_req:
+        ok, out = await install(name)
+        note = "\nЗалежності оновлено." if ok else f"\n⚠️ Залежності не встановились:\n{out[-1500:]}"
+    restart(name)
+    return f"Шаблон {(old_v or '?')[:7]} → {new_v[:7]}{note}"
+
+
+def can_template_rollback(name: str) -> bool:
+    return os.path.isdir(os.path.join(bot_dir(name), ".prev"))
+
+
+async def template_rollback(name: str) -> str:
+    """Повертає файли з .prev/ (стан до останнього оновлення шаблону) і перезапускає."""
+    d = bot_dir(name)
+    prev = os.path.join(d, ".prev")
+    if not os.path.isdir(prev):
+        raise RuntimeError("немає попередньої версії")
+    old_req = _read(os.path.join(d, "requirements.txt"))
+    for root, _, names in os.walk(prev):
+        for n in names:
+            src = os.path.join(root, n)
+            dst = os.path.join(d, os.path.relpath(src, prev))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+    shutil.rmtree(prev, ignore_errors=True)
+    note = ""
+    if _read(os.path.join(d, "requirements.txt")) != old_req:
+        ok, out = await install(name)
+        note = "\nЗалежності оновлено." if ok else f"\n⚠️ Залежності не встановились:\n{out[-1500:]}"
+    restart(name)
+    return f"Повернув шаблон {(bot_template_version(name) or '?')[:7]}{note}"
+
+
+async def update(name: str) -> str:
+    k = kind(name)
+    if k == "git":
+        return await git_update(name)
+    if k == "template":
+        return await template_update(name)
+    raise RuntimeError("цей бот не з git і не з шаблону: оновлювати нема звідки")

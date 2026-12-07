@@ -1,4 +1,4 @@
-"""Спільна база ботів на телефоні: статистика використання і звернення в підтримку.
+"""Спільна база ботів на телефоні: статистика, звернення в підтримку, бани, доступ до адмін-бота.
 
 Один файл SQLite (за замовчуванням /root/bots/.hub/hub.db) пишуть усі боти, створені з
 шаблону, а читає адмін-бот. Тека .hub починається з крапки, тому runner її ігнорує.
@@ -29,7 +29,20 @@ CREATE TABLE IF NOT EXISTS ticket_msgs (
     admin_chat INTEGER NOT NULL, msg_id INTEGER NOT NULL, ticket_id INTEGER NOT NULL,
     PRIMARY KEY (admin_chat, msg_id)
 );
+CREATE TABLE IF NOT EXISTS users (
+    bot TEXT NOT NULL, user_id INTEGER NOT NULL, name TEXT, last_seen INTEGER,
+    PRIMARY KEY (bot, user_id)
+);
+CREATE TABLE IF NOT EXISTS bans (
+    bot TEXT NOT NULL, user_id INTEGER NOT NULL, created INTEGER, by INTEGER,
+    PRIMARY KEY (bot, user_id)
+);
+CREATE TABLE IF NOT EXISTS bots (bot TEXT PRIMARY KEY, title TEXT, username TEXT);
+CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY, name TEXT, added INTEGER);
+CREATE TABLE IF NOT EXISTS access_requests (user_id INTEGER PRIMARY KEY, name TEXT, created INTEGER);
 """
+ALL = "*"  # bans.bot для бану в усій мережі ботів
+# Схему лише доповнюй: старі копії hub.py вже лежать у створених ботах.
 
 
 def db_path() -> str:
@@ -56,14 +69,19 @@ def _day(offset_days: int = 0) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(time.time() - offset_days * 86400))
 
 
-def record(bot: str, user_id: int) -> None:
-    """Рахує одне повідомлення користувача для статистики."""
+def record(bot: str, user_id: int, name: str | None = None) -> None:
+    """Рахує одне повідомлення користувача для статистики і запам'ятовує його ім'я."""
     try:
         with connect() as con:
             con.execute(
                 "INSERT INTO usage (bot, day, user_id, messages) VALUES (?, ?, ?, 1) "
                 "ON CONFLICT (bot, day, user_id) DO UPDATE SET messages = messages + 1",
                 (bot, _day(), user_id))
+            if name is not None:
+                con.execute(
+                    "INSERT INTO users VALUES (?, ?, ?, ?) ON CONFLICT (bot, user_id) "
+                    "DO UPDATE SET name = excluded.name, last_seen = excluded.last_seen",
+                    (bot, user_id, name, int(time.time())))
     except sqlite3.Error as e:
         log.warning("hub.record: %s", e)
 
@@ -120,3 +138,109 @@ def usage_stats(bot: str) -> dict:
     return {"users_today": t["users"], "msgs_today": t["msgs"],
             "users_7d": w["users"], "msgs_7d": w["msgs"],
             "users_total": a["users"], "msgs_total": a["msgs"], "open_tickets": open_t}
+
+
+# ---------- бани ----------
+
+def is_banned(bot: str, user_id: int) -> bool:
+    """Бан у цьому боті або в усій мережі. Якщо база недоступна — не банимо."""
+    try:
+        with connect() as con:
+            return con.execute("SELECT 1 FROM bans WHERE user_id = ? AND bot IN (?, ?)",
+                               (user_id, bot, ALL)).fetchone() is not None
+    except sqlite3.Error as e:
+        log.warning("hub.is_banned: %s", e)
+        return False
+
+
+def ban(bot: str, user_id: int, by: int | None = None) -> None:
+    with connect() as con:
+        con.execute("INSERT OR REPLACE INTO bans VALUES (?, ?, ?, ?)",
+                    (bot, user_id, int(time.time()), by))
+
+
+def unban(bot: str, user_id: int) -> None:
+    with connect() as con:
+        con.execute("DELETE FROM bans WHERE bot = ? AND user_id = ?", (bot, user_id))
+
+
+def list_bans(bot: str | None = None) -> list[sqlite3.Row]:
+    """Усі бани або лише цього бота (разом із банами в мережі)."""
+    with connect() as con:
+        if bot is None:
+            return con.execute("SELECT * FROM bans ORDER BY created DESC").fetchall()
+        return con.execute("SELECT * FROM bans WHERE bot IN (?, ?) ORDER BY created DESC",
+                           (bot, ALL)).fetchall()
+
+
+def remember_name(user_id: int, name: str) -> None:
+    """Ім'я користувача, відоме не з бота (напр., з пересланого повідомлення)."""
+    with connect() as con:
+        con.execute("INSERT INTO users VALUES (?, ?, ?, ?) ON CONFLICT (bot, user_id) DO UPDATE "
+                    "SET name = excluded.name, last_seen = excluded.last_seen",
+                    (ALL, user_id, name, int(time.time())))
+
+
+def user_name(user_id: int) -> str | None:
+    """Останнє відоме ім'я користувача в будь-якому боті."""
+    with connect() as con:
+        r = con.execute("SELECT name FROM users WHERE user_id = ? AND name IS NOT NULL "
+                        "ORDER BY last_seen DESC LIMIT 1", (user_id,)).fetchone()
+    return r[0] if r else None
+
+
+# ---------- назви ботів ----------
+
+def bot_meta(bot: str) -> dict:
+    with connect() as con:
+        r = con.execute("SELECT title, username FROM bots WHERE bot = ?", (bot,)).fetchone()
+    return {"title": r["title"], "username": r["username"]} if r else {"title": None, "username": None}
+
+
+def set_bot_meta(bot: str, title: str | None = None, username: str | None = None) -> None:
+    with connect() as con:
+        con.execute("INSERT INTO bots (bot) VALUES (?) ON CONFLICT (bot) DO NOTHING", (bot,))
+        if title is not None:
+            con.execute("UPDATE bots SET title = ? WHERE bot = ?", (title, bot))
+        if username is not None:
+            con.execute("UPDATE bots SET username = ? WHERE bot = ?", (username, bot))
+
+
+def titles() -> dict[str, str]:
+    with connect() as con:
+        return {r[0]: r[1] for r in con.execute("SELECT bot, title FROM bots WHERE title IS NOT NULL")}
+
+
+# ---------- білий список адмін-бота ----------
+
+def admins() -> list[sqlite3.Row]:
+    with connect() as con:
+        return con.execute("SELECT * FROM admins ORDER BY added").fetchall()
+
+
+def is_whitelisted(user_id: int) -> bool:
+    try:
+        with connect() as con:
+            return con.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,)).fetchone() is not None
+    except sqlite3.Error as e:
+        log.warning("hub.is_whitelisted: %s", e)
+        return False
+
+
+def add_admin(user_id: int, name: str | None) -> None:
+    with connect() as con:
+        con.execute("INSERT OR REPLACE INTO admins VALUES (?, ?, ?)", (user_id, name, int(time.time())))
+        con.execute("DELETE FROM access_requests WHERE user_id = ?", (user_id,))
+
+
+def remove_admin(user_id: int) -> None:
+    with connect() as con:
+        con.execute("DELETE FROM admins WHERE user_id = ?", (user_id,))
+
+
+def request_access(user_id: int, name: str) -> bool:
+    """Запам'ятовує запит на доступ. True, якщо це перший запит (тоді варто сповістити власника)."""
+    with connect() as con:
+        cur = con.execute("INSERT OR IGNORE INTO access_requests VALUES (?, ?, ?)",
+                          (user_id, name, int(time.time())))
+        return cur.rowcount == 1

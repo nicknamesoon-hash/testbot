@@ -1,7 +1,8 @@
 """Тестовий Telegram-бот, що працює на телефоні (Homedroid / Alpine), і адмін-бот для інших ботів.
 
 Команди: /start /help /ping /status /time /dice /buttons, а будь-який текст повертається назад.
-Адмінська частина (/bots /stats /newbot, підтримка) — у admin.py.
+Адмінська частина (меню на кнопках, боти, статистика, бани, білий список, підтримка) — у admin.py.
+Бот приватний: відповідає лише власнику (ADMIN_ID) і білому списку.
 Токен береться зі змінної оточення BOT_TOKEN (файл .env у папці бота).
 """
 import asyncio
@@ -17,7 +18,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import telegram
-from telegram import BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -52,7 +53,7 @@ def git_version() -> str:
         return "невідомо"
 
 HELP = (
-    "<b>Тестовий бот на телефоні</b> 📱\n\n"
+    "<b>Інше</b>\n"
     "/ping — перевірити затримку\n"
     "/status — стан бота і сервера\n"
     "/time — поточний час\n"
@@ -80,11 +81,12 @@ def fmt_uptime(seconds: float) -> str:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     name = html.escape(update.effective_user.first_name) if update.effective_user else "друже"
-    await update.effective_message.reply_html(f"Привіт, {name}! 👋\n\n{help_for(update)}")
+    await update.effective_message.reply_html(f"Привіт, {name}! 👋\n\n{help_for(update)}",
+                                              reply_markup=admin.menu_kb(update.effective_user.id))
 
 
 def help_for(update: Update) -> str:
-    return HELP + ("\n\n" + admin.HELP if is_admin(update) else "")
+    return admin.HELP + "\n\n" + HELP
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -196,14 +198,9 @@ COMMANDS = [
 
 
 async def post_init(app: Application) -> None:
-    await app.bot.set_my_commands(COMMANDS)
-    for a in ADMINS:  # адміну в меню показуємо ще й адмінські команди
-        try:
-            await app.bot.set_my_commands(admin.COMMANDS + COMMANDS + [("logs", "Лог бота")],
-                                          scope=BotCommandScopeChat(a))
-        except telegram.error.TelegramError as e:
-            log.warning("set_my_commands для адміна %s: %s", a, e)
-    admin.start_background(app)
+    await app.bot.set_my_commands([("start", "Почати")])  # решта бачить лише це: бот приватний
+    admin.EXTRA_COMMANDS = COMMANDS + [("logs", "Лог бота")]
+    await admin.on_start(app)  # команди адмінам, фонові задачі
     me = await app.bot.get_me()
     log.info("Бот @%s запущено", me.username)
 
@@ -215,7 +212,7 @@ def main() -> None:
     app = (Application.builder().token(token)
            .post_init(post_init).post_shutdown(admin.stop_background).build())
     app.add_handler(TypeHandler(Update, count), group=-1)
-    admin.register(app)
+    admin.register(app, help_handler=help_cmd)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("ping", ping))

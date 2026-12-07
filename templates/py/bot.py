@@ -1,7 +1,8 @@
 """Бот, створений адмін-ботом із шаблону templates/py.
 
 Вміє /start, /help, /support (звернення в підтримку) і повторює текст. Кожне повідомлення
-рахується в спільній базі hub.py, звідки адмін-бот бере статистику й звернення.
+рахується в спільній базі hub.py, звідки адмін-бот бере статистику й звернення. Користувачів,
+забанених адміном у цьому боті або в усій мережі, бот ігнорує.
 Налаштування в .env: BOT_TOKEN (обов'язково), TZ.
 """
 import logging
@@ -9,7 +10,15 @@ import os
 import sys
 
 from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
+from telegram.ext import (
+    Application,
+    ApplicationHandlerStop,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    TypeHandler,
+    filters,
+)
 
 import hub
 
@@ -27,9 +36,19 @@ HELP = (
 )
 
 
+async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Забаненим — нічого, крім короткої відповіді на команди."""
+    u, msg = update.effective_user, update.effective_message
+    if u and hub.is_banned(NAME, u.id):
+        if msg and msg.text and msg.text.startswith("/"):
+            await msg.reply_text("⛔ Вас заблоковано адміністратором.")
+        raise ApplicationHandlerStop
+
+
 async def count(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_user and update.effective_message:
-        hub.record(NAME, update.effective_user.id)
+    u = update.effective_user
+    if u and update.effective_message:
+        hub.record(NAME, u.id, u.full_name + (f" @{u.username}" if u.username else ""))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -87,6 +106,7 @@ def main() -> None:
     if not token:
         sys.exit("BOT_TOKEN не задано")
     app = Application.builder().token(token).post_init(post_init).build()
+    app.add_handler(TypeHandler(Update, guard), group=-2)
     app.add_handler(TypeHandler(Update, count), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
