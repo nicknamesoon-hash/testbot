@@ -29,7 +29,40 @@ class HubTest(TempBots):
         self.assertEqual(hub.pending_tickets(), [])
         self.assertEqual(hub.usage_stats("a")["open_tickets"], 1)
         hub.mark_answered(tid)
+        hub.start_work(tid)
+        self.assertEqual(hub.ticket(tid)["status"], "work")
+        self.assertEqual(hub.usage_stats("a")["open_tickets"], 1, "відповідь не закриває звернення")
+        hub.set_status(tid, "done")
         self.assertEqual(hub.usage_stats("a")["open_tickets"], 0)
+        hub.start_work(tid)
+        self.assertEqual(hub.ticket(tid)["status"], "done", "start_work змінює лише нові")
+        with self.assertRaises(ValueError):
+            hub.set_status(tid, "bogus")
+
+    def test_owner_notifications(self):
+        a = hub.add_ticket("a", 1, 1, "Ann", "x", to_owner=False)
+        hub.add_ticket("a", 2, 2, "Bob", "y")  # до власника: йому прийде повне звернення
+        self.assertEqual([t["id"] for t in hub.unnotified_tickets()], [a])
+        hub.mark_owner_notified(a, [(42, 5)])
+        self.assertEqual(hub.unnotified_tickets(), [])
+        self.assertEqual(hub.ticket_by_admin_msg(42, 5)["id"], a)
+        self.assertEqual(len(hub.open_tickets()), 2)
+
+    def test_existing_tickets_are_not_renotified_after_upgrade(self):
+        path = hub.db_path()
+        os.makedirs(os.path.dirname(path))
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY, bot TEXT NOT NULL, chat_id INTEGER "
+                    "NOT NULL, user_id INTEGER, user_name TEXT, text TEXT NOT NULL, created INTEGER NOT "
+                    "NULL, forwarded INTEGER NOT NULL DEFAULT 0, answered INTEGER NOT NULL DEFAULT 0, "
+                    "to_owner INTEGER NOT NULL DEFAULT 1)")
+        con.execute("INSERT INTO tickets (bot, chat_id, text, created, to_owner) VALUES ('a', 1, 'old', 0, 0)")
+        con.commit()
+        con.close()
+        self.assertEqual(hub.unnotified_tickets(), [])
+        new = hub.add_ticket("a", 1, 1, "Ann", "new", to_owner=False)
+        hub._ready.clear()  # перезапуск процесу: міграція не повинна позначити нове сповіщеним
+        self.assertEqual([t["id"] for t in hub.unnotified_tickets()], [new])
 
     def test_old_call_without_attachment(self):
         # Старі копії шаблону викликають add_ticket без вкладення.

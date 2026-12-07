@@ -57,7 +57,15 @@ MIGRATIONS = [
     # За замовчуванням 1: старі копії шаблону про адмінів ботів не знають.
     "ALTER TABLE tickets ADD COLUMN to_owner INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE tickets ADD COLUMN escalated_by TEXT",  # хто з адмінів бота передав власнику
+    "ALTER TABLE tickets ADD COLUMN status TEXT NOT NULL DEFAULT 'new'",  # див. STATUSES
+    "ALTER TABLE tickets ADD COLUMN from_admin INTEGER NOT NULL DEFAULT 0",  # написав адмін бота
+    # Коротке сповіщення власнику про звернення, яке ведуть адміни бота. Уже наявні звернення
+    # позначаються сповіщеними, щоб після оновлення не прийшла лавина старих сповіщень.
+    ("ALTER TABLE tickets ADD COLUMN owner_notified INTEGER NOT NULL DEFAULT 0",
+     "UPDATE tickets SET owner_notified = 1"),
 ]
+STATUSES = {"new": "🆕 Новий", "work": "🛠 В роботі", "done": "✅ Вирішено", "ignored": "🙈 Ігнор"}
+OPEN_STATUSES = ("new", "work")
 ALL = "*"  # bans.bot для бану в усій мережі ботів
 # Схему лише доповнюй: старі копії hub.py вже лежать у створених ботах.
 
@@ -78,12 +86,16 @@ def _prepare(con: sqlite3.Connection, path: str) -> None:
     except sqlite3.OperationalError as e:
         log.warning("WAL: %s", e)
     con.executescript(SCHEMA)
-    for sql in MIGRATIONS:
+    for m in MIGRATIONS:
+        sql, after = m if isinstance(m, tuple) else (m, None)
         try:
             con.execute(sql)
         except sqlite3.OperationalError as e:
             if "duplicate column" not in str(e):
                 raise
+        else:
+            if after:  # лише коли колонку щойно додано
+                con.execute(after)
     con.commit()
     _ready.add(path)
 
@@ -128,16 +140,17 @@ def record(bot: str, user_id: int, name: str | None = None) -> None:
 
 def add_ticket(bot: str, chat_id: int, user_id: int | None, user_name: str, text: str,
                file_id: str | None = None, file_type: str | None = None,
-               to_owner: bool = True) -> int | None:
+               to_owner: bool = True, from_admin: bool = False) -> int | None:
     """Звернення в підтримку; file_id/file_type — вкладення (file_id чинний лише в боті bot).
-    to_owner=False — звернення ведуть адміни самого бота, головний адмін-бот його не пересилає."""
+    to_owner=False — звернення ведуть адміни самого бота (власник отримує лише коротке
+    сповіщення); from_admin — звернення написав адміністратор цього бота."""
     try:
         with connect() as con:
             cur = con.execute(
                 "INSERT INTO tickets (bot, chat_id, user_id, user_name, text, created, file_id, "
-                "file_type, to_owner) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "file_type, to_owner, from_admin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (bot, chat_id, user_id, user_name, text, int(time.time()), file_id, file_type,
-                 int(to_owner)))
+                 int(to_owner), int(from_admin)))
             return cur.lastrowid
     except sqlite3.Error as e:
         log.error("hub.add_ticket: %s", e)
@@ -154,6 +167,42 @@ def pending_tickets() -> list[sqlite3.Row]:
     with connect() as con:
         return con.execute("SELECT * FROM tickets WHERE forwarded = 0 AND to_owner = 1 "
                            "ORDER BY id").fetchall()
+
+
+def unnotified_tickets() -> list[sqlite3.Row]:
+    """Звернення, які ведуть адміни бота, а власник ще не отримав про них сповіщення."""
+    with connect() as con:
+        return con.execute("SELECT * FROM tickets WHERE to_owner = 0 AND owner_notified = 0 "
+                           "ORDER BY id").fetchall()
+
+
+def mark_owner_notified(ticket_id: int, msgs: list[tuple[int, int]]) -> None:
+    """msgs: (chat_id, message_id) сповіщень у головному адмін-боті; реплай на них теж іде
+    користувачу, як і на повне звернення."""
+    with connect() as con:
+        con.execute("UPDATE tickets SET owner_notified = 1 WHERE id = ?", (ticket_id,))
+        con.executemany("INSERT OR REPLACE INTO ticket_msgs VALUES (?, ?, ?)",
+                        [(c, m, ticket_id) for c, m in msgs])
+
+
+def set_status(ticket_id: int, status: str) -> None:
+    if status not in STATUSES:
+        raise ValueError(f"невідомий статус {status}")
+    with connect() as con:
+        con.execute("UPDATE tickets SET status = ? WHERE id = ?", (status, ticket_id))
+
+
+def start_work(ticket_id: int) -> None:
+    """Перша відповідь на нове звернення переводить його «в роботу»."""
+    with connect() as con:
+        con.execute("UPDATE tickets SET status = 'work' WHERE id = ? AND status = 'new'", (ticket_id,))
+
+
+def open_tickets(limit: int = 30) -> list[sqlite3.Row]:
+    """Відкриті (нові й у роботі) звернення всіх ботів, нові спершу."""
+    with connect() as con:
+        return con.execute("SELECT * FROM tickets WHERE status IN ('new', 'work') "
+                           "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
 
 
 def escalate(ticket_id: int, by_name: str | None) -> bool:
@@ -214,7 +263,7 @@ def ticket_by_bot_msg(bot: str, admin_chat: int, msg_id: int) -> sqlite3.Row | N
 def mark_forwarded(ticket_id: int, msgs: list[tuple[int, int]]) -> None:
     """msgs: (chat_id адміна, message_id) пересланих повідомлень."""
     with connect() as con:
-        con.execute("UPDATE tickets SET forwarded = 1 WHERE id = ?", (ticket_id,))
+        con.execute("UPDATE tickets SET forwarded = 1, owner_notified = 1 WHERE id = ?", (ticket_id,))
         con.executemany("INSERT OR REPLACE INTO ticket_msgs VALUES (?, ?, ?)",
                         [(c, m, ticket_id) for c, m in msgs])
 
@@ -246,7 +295,7 @@ def usage_stats(bot: str) -> dict:
         t = con.execute(q, (bot, today)).fetchone()
         w = con.execute(q, (bot, week)).fetchone()
         a = con.execute(q, (bot, "")).fetchone()
-        open_t = con.execute("SELECT COUNT(*) FROM tickets WHERE bot = ? AND answered = 0",
+        open_t = con.execute("SELECT COUNT(*) FROM tickets WHERE bot = ? AND status IN ('new', 'work')",
                              (bot,)).fetchone()[0]
     return {"users_today": t["users"], "msgs_today": t["msgs"],
             "users_7d": w["users"], "msgs_7d": w["msgs"],

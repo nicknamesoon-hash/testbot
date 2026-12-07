@@ -149,6 +149,34 @@ class SupportRoutingTest(Base):
         self.run_tpl(self.callback(BOT_ADMIN, f"ba:esc:{tid}"))
         self.assertTrue(any("вже у власника" in a for a in self.answers()))
 
+    def test_ticket_from_bot_admin_goes_to_owner_marked(self):
+        hub.add_bot_admin(BOT, BOT_ADMIN, "Адмін")
+        hub.add_bot_admin(BOT, OTHER, "Інший")
+        self.run_tpl(self.message(BOT_ADMIN, "/support потрібна допомога власника"))
+        t = self.one_ticket()
+        self.assertEqual((t["from_admin"], t["to_owner"]), (1, 1))
+        self.assertEqual(self.sent_to(OTHER), [], "колегам-адмінам не розсилається")
+        self.assertEqual(len(hub.pending_tickets()), 1)
+
+    def test_status_buttons_for_bot_admin(self):
+        hub.add_bot_admin(BOT, BOT_ADMIN, "Адмін")
+        self.run_tpl(self.message(USER, "/support а"))
+        tid = self.one_ticket()["id"]
+        self.assertIn("Статус: 🆕 Новий", self.sent_to(BOT_ADMIN)[0])
+        self.run_tpl(self.callback(BOT_ADMIN, f"ba:st:{tid}:done"))
+        self.assertEqual(hub.ticket(tid)["status"], "done")
+        edits = [d["text"] for e, d in self.calls if e == "editMessageText"]
+        self.assertIn("Статус: ✅ Вирішено", edits[-1])
+        self.run_tpl(self.callback(USER, f"ba:st:{tid}:ignored"))
+        self.assertEqual(hub.ticket(tid)["status"], "done", "користувач не змінює статус")
+
+    def test_admin_reply_moves_to_work(self):
+        hub.add_bot_admin(BOT, BOT_ADMIN, "Адмін")
+        self.run_tpl(self.message(USER, "/support а"))
+        (_, msg_id), = self.ticket_msgs()
+        self.run_tpl(self.message(BOT_ADMIN, "дивлюсь", msg_id=8, reply_to=msg_id))
+        self.assertEqual(self.one_ticket()["status"], "work")
+
     def ticket_msgs(self):
         with hub.connect() as con:
             return [(r[0], r[1]) for r in con.execute("SELECT admin_chat, msg_id FROM bot_ticket_msgs")]
@@ -204,6 +232,45 @@ class OwnerSideTest(Base):
         os.makedirs(d)
         with open(os.path.join(d, ".env"), "w") as f:
             f.write("BOT_TOKEN=3:" + "C" * 35 + "\n")
+
+    def test_owner_gets_short_note_for_bot_admin_tickets(self):
+        self.make_bot_folder()
+        hub.set_bot_meta(BOT, "Магазин", None)
+        tid = hub.add_ticket(BOT, USER, USER, "Юзер", "секретний текст звернення", to_owner=False)
+        self.run_main(admin.notify_new_tickets)
+        (note,) = self.sent_to(OWNER)
+        self.assertIn("Новий запит", note)
+        self.assertIn("Магазин", note)
+        self.assertNotIn("секретний текст", note, "у сповіщенні лише факт нового запиту")
+        self.run_main(admin.notify_new_tickets)
+        self.assertEqual(len(self.sent_to(OWNER)), 1, "без повторів")
+
+        async def press(app):
+            await app.process_update(Update.de_json(self.callback(OWNER, f"tst:{tid}:ignored:n"), app.bot))
+        self.run_main(press)
+        self.assertEqual(hub.ticket(tid)["status"], "ignored")
+        self.assertIn("Статус: 🙈 Ігнор", [d["text"] for e, d in self.calls if e == "editMessageText"][-1])
+
+    def test_from_admin_mark_in_owner_forward(self):
+        self.make_bot_folder()
+        hub.add_ticket(BOT, BOT_ADMIN, BOT_ADMIN, "Адмін", "питання", from_admin=True)
+        self.run_main(admin.forward_tickets)
+        (fwd,) = self.sent_to(OWNER)
+        self.assertIn("Від адміністратора бота", fwd)
+        self.assertIn("Статус: 🆕 Новий", fwd)
+
+    def test_tickets_list(self):
+        self.make_bot_folder()
+        a = hub.add_ticket(BOT, USER, USER, "Юзер", "відкрите", to_owner=False)
+        b = hub.add_ticket(BOT, USER, USER, "Юзер", "закрите")
+        hub.set_status(b, "done")
+
+        async def open_list(app):
+            await app.process_update(Update.de_json(self.message(OWNER, "/tickets"), app.bot))
+        self.run_main(open_list)
+        (lst,) = self.sent_to(OWNER)
+        self.assertIn(f"#{a}", lst)
+        self.assertNotIn(f"#{b}", lst)
 
     def test_escalated_ticket_reaches_owner_and_answer_is_copied(self):
         self.make_bot_folder()

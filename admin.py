@@ -54,7 +54,8 @@ SELF_REQUIRED = "admin.py"
 # ---------- кнопки головного меню (ReplyKeyboard) ----------
 B_BOTS, B_STATS, B_NEW = "🤖 Боти", "📊 Статистика", "➕ Новий бот"
 B_BANS, B_ACCESS, B_HELP = "🚫 Бани", "👥 Доступ", "❓ Допомога"
-MENU_TEXTS = [B_BOTS, B_STATS, B_NEW, B_BANS, B_ACCESS, B_HELP]
+B_TICKETS = "🆘 Запити"
+MENU_TEXTS = [B_BOTS, B_STATS, B_NEW, B_BANS, B_ACCESS, B_HELP, B_TICKETS]
 MENU = filters.Text(MENU_TEXTS)
 
 HELP = (
@@ -62,13 +63,16 @@ HELP = (
     f"{B_BOTS} — боти на телефоні: увімкнути, вимкнути, перезапустити, оновити, відкотити, "
     "автооновлення, лог, бани, посилання\n"
     f"{B_STATS} — стан і користувачі всіх ботів\n"
+    f"{B_TICKETS} — відкриті звернення всіх ботів зі статусами\n"
     f"{B_NEW} — створити бота за шаблоном (назва може бути кирилицею)\n"
     f"{B_BANS} — заблоковані користувачі (в окремому боті або в усій мережі)\n"
     f"{B_ACCESS} — білий список адмін-бота (лише власник)\n"
-    "Звернення з /support інших ботів приходять сюди: відповідайте на них реплаєм.\n"
+    "Звернення з /support інших ботів приходять сюди: відповідайте на них реплаєм і ставте статус "
+    "кнопками. Про звернення, які ведуть адміни ботів, приходить коротке «🆕 Новий запит».\n"
     "/cancel — скасувати поточну дію."
 )
-COMMANDS = [("menu", "Меню"), ("bots", "Мої боти"), ("stats", "Статистика ботів"),
+COMMANDS = [("menu", "Меню"), ("bots", "Мої боти"), ("tickets", "Запити в підтримку"),
+            ("stats", "Статистика ботів"),
             ("newbot", "Створити бота"), ("bans", "Бани"), ("access", "Білий список")]
 
 
@@ -143,8 +147,8 @@ async def deny(update: Update, owner_only: bool = False) -> None:
 
 
 def menu_kb(uid: int | None) -> ReplyKeyboardMarkup:
-    rows = [[B_BOTS, B_STATS], [B_NEW, B_BANS]]
-    rows.append([B_ACCESS, B_HELP] if is_owner(uid) else [B_HELP])
+    rows = [[B_BOTS, B_TICKETS], [B_STATS, B_NEW]]
+    rows.append([B_BANS, B_ACCESS, B_HELP] if is_owner(uid) else [B_BANS, B_HELP])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
@@ -925,6 +929,8 @@ async def menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await bots_cmd(update, context)
     elif text == B_STATS:
         await stats_cmd(update, context)
+    elif text == B_TICKETS:
+        await tickets_cmd(update, context)
     elif text == B_BANS:
         await bans_cmd(update, context)
     elif text == B_ACCESS:
@@ -973,6 +979,121 @@ async def copy_media(src: telegram.Bot, dst: telegram.Bot, chat_id: int, kind: s
     return await send(chat_id, data, caption=caption, filename=filename, **kw)
 
 
+def ticket_view(t, title: str, mode: str = "full") -> tuple[str, InlineKeyboardMarkup]:
+    """Звернення t у головному адмін-боті. mode: "full" — повністю (звернення для вас),
+    "note" — коротке сповіщення про звернення, яке веде адмін бота."""
+    status = hub.STATUSES.get(t["status"], t["status"])
+    head = f"🆘 <b>{e(title)}</b> · #{t['id']} · {e(t['user_name'] or '?')} (<code>{t['user_id']}</code>)"
+    lines = []
+    if mode == "note":
+        lines.append(f"🆕 <b>Новий запит</b> у «{e(title)}» · #{t['id']} · {e(t['user_name'] or '?')}")
+        lines.append("Веде адмін бота; вам — для відома.")
+    else:
+        lines.append(head)
+    if t["from_admin"]:
+        lines.append("🛡 <b>Від адміністратора бота</b>")
+    if mode != "note" and t["escalated_by"]:
+        lines.append(f"⬆️ Передав адмін бота: {e(t['escalated_by'])}")
+    lines.append(f"Статус: {status}")
+    if mode != "note":
+        kind = t["file_type"] if t["file_id"] else None
+        attach = f"📎 {MEDIA_NAMES.get(kind, kind)}\n" if kind else ""
+        lines.append(f"\n{attach}{e(t['text'])}\n")
+        lines.append("<i>Відповідайте реплаєм (текстом, фото чи файлом) на це повідомлення.</i>")
+    m = "n" if mode == "note" else "f"
+    rows = [[Btn(("• " if s == t["status"] else "") + label, callback_data=f"tst:{t['id']}:{s}:{m}")
+             for s, label in hub.STATUSES.items() if s != "new"]]
+    if mode != "note" and t["user_id"] and not t["from_admin"]:
+        rows.append([Btn(f"🚫 Бан у «{title}»"[:40], callback_data=f"ban:{t['bot']}:{t['user_id']}"),
+                     Btn("⛔ Бан у мережі", callback_data=f"ban:*:{t['user_id']}")])
+    return "\n".join(lines)[:4000], InlineKeyboardMarkup(rows)
+
+
+async def notify_new_tickets(app: Application) -> None:
+    """Коротке «новий запит» власникам про кожне звернення, яке веде адмін бота."""
+    new = await asyncio.to_thread(hub.unnotified_tickets)
+    if not new:
+        return
+    titles = await asyncio.to_thread(hub.titles)
+    for t in new:
+        text, kb = ticket_view(t, titles.get(t["bot"], t["bot"]), "note")
+        sent = []
+        for o in OWNERS:
+            try:
+                m = await app.bot.send_message(o, text, parse_mode="HTML", reply_markup=kb)
+                sent.append((o, m.message_id))
+            except TelegramError as ex:
+                log.warning("Сповіщення про звернення %s власнику %s: %s", t["id"], o, ex)
+        if sent or not OWNERS:
+            await asyncio.to_thread(hub.mark_owner_notified, t["id"], sent)
+
+
+async def on_status_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not is_admin(update):
+        return await deny(update)
+    try:
+        _, tid, status, mode = (q.data or "").split(":")
+        tid = int(tid)
+    except ValueError:
+        return await q.answer()
+    if status not in hub.STATUSES:
+        return await q.answer()
+    t = await asyncio.to_thread(hub.ticket, tid)
+    if not t:
+        return await q.answer("Звернення не знайдено", show_alert=True)
+    await asyncio.to_thread(hub.set_status, tid, status)
+    await q.answer(hub.STATUSES[status])
+    title = (await asyncio.to_thread(hub.titles)).get(t["bot"], t["bot"])
+    await edit(q, *ticket_view(await asyncio.to_thread(hub.ticket, tid), title,
+                               "note" if mode == "n" else "full"))
+
+
+# ---------- розділ «Запити» ----------
+
+def tickets_view() -> tuple[str, InlineKeyboardMarkup]:
+    titles = hub.titles()
+    open_t = hub.open_tickets(30)
+    if not open_t:
+        return "🆘 Відкритих запитів немає.", InlineKeyboardMarkup([[Btn("🔃 Оновити", callback_data="tks")]])
+    lines = ["🆘 <b>Відкриті запити</b> (нові й у роботі, нові спершу)"]
+    rows = []
+    for t in open_t:
+        icon = hub.STATUSES.get(t["status"], "").split(" ")[0]
+        who_ = "у вас" if t["to_owner"] else "веде адмін бота"
+        adm = " · 🛡" if t["from_admin"] else ""
+        title = titles.get(t["bot"], t["bot"])
+        lines.append(f"{icon} #{t['id']} · <b>{e(title)}</b> · {e(t['user_name'] or '?')}{adm} · {who_}")
+        rows.append([Btn(f"{icon} #{t['id']} {title}: {t['text']}"[:60], callback_data=f"tk:{t['id']}")])
+    rows.append([Btn("🔃 Оновити", callback_data="tks")])
+    return "\n".join(lines)[:4000], InlineKeyboardMarkup(rows)
+
+
+async def tickets_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return await deny(update)
+    text, kb = await asyncio.to_thread(tickets_view)
+    await update.effective_message.reply_html(text, reply_markup=kb)
+
+
+async def on_tickets_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not is_admin(update):
+        return await deny(update)
+    if q.data == "tks":
+        await q.answer()
+        return await edit(q, *(await asyncio.to_thread(tickets_view)))
+    t = await asyncio.to_thread(hub.ticket, int(q.data.split(":", 1)[1]))
+    if not t:
+        return await q.answer("Звернення не знайдено", show_alert=True)
+    await q.answer()
+    title = (await asyncio.to_thread(hub.titles)).get(t["bot"], t["bot"])
+    text, kb = ticket_view(t, title, "full")
+    m = await q.message.reply_html(text, reply_markup=kb)
+    # Реплай на цю картку теж відповідає користувачу.
+    await asyncio.to_thread(hub.mark_owner_notified, t["id"], [(m.chat_id, m.message_id)])
+
+
 async def forward_tickets(app: Application) -> None:
     pending = await asyncio.to_thread(hub.pending_tickets)
     if not pending:
@@ -982,21 +1103,12 @@ async def forward_tickets(app: Application) -> None:
     for t in pending:
         title = titles.get(t["bot"], t["bot"])
         kind = t["file_type"] if t["file_id"] else None
-        attach = f"📎 {MEDIA_NAMES.get(kind, kind)}\n" if kind else ""
-        via = (f"⬆️ Передав адмін бота: {e(t['escalated_by'])}\n" if t["escalated_by"] else "")
-        text = (f"🆘 <b>{e(title)}</b> · #{t['id']} · {e(t['user_name'] or '?')} "
-                f"(<code>{t['user_id']}</code>)\n{via}\n{attach}{e(t['text'])}\n\n"
-                "<i>Відповідайте реплаєм (текстом, фото чи файлом) на це повідомлення.</i>")
-        kb = None
-        if t["user_id"]:
-            kb = InlineKeyboardMarkup([[
-                Btn(f"🚫 Бан у «{title}»"[:40], callback_data=f"ban:{t['bot']}:{t['user_id']}"),
-                Btn("⛔ Бан у мережі", callback_data=f"ban:*:{t['user_id']}")]])
+        text, kb = ticket_view(t, title, "full")
         src_token = manager.bot_token(t["bot"]) if kind else None
         sent = []
         for admin in recipients:
             try:
-                m = await app.bot.send_message(admin, text[:4000], parse_mode="HTML", reply_markup=kb)
+                m = await app.bot.send_message(admin, text, parse_mode="HTML", reply_markup=kb)
                 sent.append((admin, m.message_id))
             except TelegramError as ex:
                 log.warning("Не вдалося переслати звернення %s адміну %s: %s", t["id"], admin, ex)
@@ -1025,6 +1137,7 @@ async def support_loop(app: Application) -> None:
     while True:
         try:
             await forward_tickets(app)
+            await notify_new_tickets(app)
         except Exception:
             log.exception("support_loop")
         await asyncio.sleep(SUPPORT_POLL)
@@ -1112,7 +1225,8 @@ async def try_support_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await msg.reply_text(f"❌ Не вдалося надіслати: {ex}")
         return True
     await asyncio.to_thread(hub.mark_answered, t["id"])
-    await msg.reply_text("✅ Відповідь надіслано.")
+    await asyncio.to_thread(hub.start_work, t["id"])
+    await msg.reply_text("✅ Відповідь надіслано. Коли питання закрите — позначте «✅ Вирішено».")
     return True
 
 
@@ -1151,6 +1265,9 @@ def register(app: Application, help_handler=None) -> None:
     app.add_handler(CommandHandler("bots", bots_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("bans", bans_cmd))
+    app.add_handler(CommandHandler("tickets", tickets_cmd))
+    app.add_handler(CallbackQueryHandler(on_status_button, pattern=r"^tst:"))
+    app.add_handler(CallbackQueryHandler(on_tickets_button, pattern=r"^(tks$|tk:)"))
     app.add_handler(CommandHandler("access", access_cmd))
     app.add_handler(CallbackQueryHandler(on_admin_button, pattern=r"^(bots$|bot:|act:|rb:|rbt:|delok:)"))
     app.add_handler(CallbackQueryHandler(on_bans_button, pattern=r"^(bans:|unban:|ban:)"))
