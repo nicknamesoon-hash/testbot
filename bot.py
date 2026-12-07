@@ -76,17 +76,17 @@ def fmt_uptime(seconds: float) -> str:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    name = update.effective_user.first_name if update.effective_user else "друже"
-    await update.message.reply_html(f"Привіт, {name}! 👋\n\n{HELP}")
+    name = html.escape(update.effective_user.first_name) if update.effective_user else "друже"
+    await update.effective_message.reply_html(f"Привіт, {name}! 👋\n\n{HELP}")
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_html(HELP)
+    await update.effective_message.reply_html(HELP)
 
 
 async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     t0 = time.perf_counter()
-    msg = await update.message.reply_text("🏓 Pong…")
+    msg = await update.effective_message.reply_text("🏓 Pong…")
     ms = (time.perf_counter() - t0) * 1000
     await msg.edit_text(f"🏓 Pong! Відповідь Telegram API: {ms:.0f} мс")
 
@@ -100,16 +100,16 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"🐍 Python {platform.python_version()}, python-telegram-bot {telegram.__version__}\n"
         f"🖥 {platform.machine()}, бот: {os.environ.get('BOT_NAME', 'testbot')}"
     )
-    await update.message.reply_html(text)
+    await update.effective_message.reply_html(text)
 
 
 async def now(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     t = datetime.now(TZ)
-    await update.message.reply_text(f"🕒 {t:%d.%m.%Y %H:%M:%S} ({TZ.key})")
+    await update.effective_message.reply_text(f"🕒 {t:%d.%m.%Y %H:%M:%S} ({TZ.key})")
 
 
 async def dice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_dice()
+    await update.effective_message.reply_dice()
 
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -118,7 +118,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
          InlineKeyboardButton("👎 Ні", callback_data="dislike")],
         [InlineKeyboardButton("🔢 Лічильник: 0", callback_data="count:0")],
     ])
-    await update.message.reply_text("Натисни кнопку:", reply_markup=kb)
+    await update.effective_message.reply_text("Натисни кнопку:", reply_markup=kb)
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -135,17 +135,17 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_html(f"Ваш Telegram ID: <code>{update.effective_user.id}</code>")
+    await update.effective_message.reply_html(f"Ваш Telegram ID: <code>{update.effective_user.id}</code>")
 
 
 async def version(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(f"📦 Версія: {git_version()}")
+    await update.effective_message.reply_text(f"📦 Версія: {git_version()}")
 
 
 async def logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/logs [N] — останні N рядків bot.log (лише для ADMIN_ID)."""
     if not is_admin(update):
-        await update.message.reply_text("⛔ Лише для адміністратора (ADMIN_ID у .env).")
+        await update.effective_message.reply_text("⛔ Лише для адміністратора (ADMIN_ID у .env).")
         return
     n = int(context.args[0]) if context.args and context.args[0].isdigit() else 30
     try:
@@ -153,12 +153,15 @@ async def logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             tail = "".join(f.readlines()[-min(n, 200):])
     except OSError:
         tail = "(лог порожній)"
-    tail = tail[-3800:] or "(лог порожній)"
-    await update.message.reply_html(f"<pre>{html.escape(tail)}</pre>")
+    text = html.escape(tail) or "(лог порожній)"
+    if len(text) > 4000:  # Telegram limit is 4096 chars; cut at a line start, after escaping
+        text = text[-4000:]
+        text = text[text.find("\n") + 1:] or text
+    await update.effective_message.reply_html(f"<pre>{text}</pre>")
 
 
 async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(update.message.text)
+    await update.effective_message.reply_text(update.effective_message.text)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
