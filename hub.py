@@ -40,11 +40,23 @@ CREATE TABLE IF NOT EXISTS bans (
 CREATE TABLE IF NOT EXISTS bots (bot TEXT PRIMARY KEY, title TEXT, username TEXT);
 CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY, name TEXT, added INTEGER);
 CREATE TABLE IF NOT EXISTS access_requests (user_id INTEGER PRIMARY KEY, name TEXT, created INTEGER);
+CREATE TABLE IF NOT EXISTS bot_admins (
+    bot TEXT NOT NULL, user_id INTEGER NOT NULL, name TEXT, added INTEGER, by INTEGER,
+    PRIMARY KEY (bot, user_id)
+);
+CREATE TABLE IF NOT EXISTS bot_ticket_msgs (
+    bot TEXT NOT NULL, admin_chat INTEGER NOT NULL, msg_id INTEGER NOT NULL, ticket_id INTEGER NOT NULL,
+    PRIMARY KEY (bot, admin_chat, msg_id)
+);
 """
 # Колонки, додані пізніше. CREATE TABLE IF NOT EXISTS не додає їх до вже створених таблиць.
 MIGRATIONS = [
     "ALTER TABLE tickets ADD COLUMN file_id TEXT",    # file_id вкладення (у боті-джерелі)
     "ALTER TABLE tickets ADD COLUMN file_type TEXT",  # photo / document / voice / video / audio
+    # 1 — звернення для власника (головний адмін-бот), 0 — його ведуть адміни самого бота.
+    # За замовчуванням 1: старі копії шаблону про адмінів ботів не знають.
+    "ALTER TABLE tickets ADD COLUMN to_owner INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE tickets ADD COLUMN escalated_by TEXT",  # хто з адмінів бота передав власнику
 ]
 ALL = "*"  # bans.bot для бану в усій мережі ботів
 # Схему лише доповнюй: старі копії hub.py вже лежать у створених ботах.
@@ -115,23 +127,88 @@ def record(bot: str, user_id: int, name: str | None = None) -> None:
 
 
 def add_ticket(bot: str, chat_id: int, user_id: int | None, user_name: str, text: str,
-               file_id: str | None = None, file_type: str | None = None) -> int | None:
-    """Звернення в підтримку; file_id/file_type — вкладення (file_id чинний лише в боті bot)."""
+               file_id: str | None = None, file_type: str | None = None,
+               to_owner: bool = True) -> int | None:
+    """Звернення в підтримку; file_id/file_type — вкладення (file_id чинний лише в боті bot).
+    to_owner=False — звернення ведуть адміни самого бота, головний адмін-бот його не пересилає."""
     try:
         with connect() as con:
             cur = con.execute(
-                "INSERT INTO tickets (bot, chat_id, user_id, user_name, text, created, file_id, file_type) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (bot, chat_id, user_id, user_name, text, int(time.time()), file_id, file_type))
+                "INSERT INTO tickets (bot, chat_id, user_id, user_name, text, created, file_id, "
+                "file_type, to_owner) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (bot, chat_id, user_id, user_name, text, int(time.time()), file_id, file_type,
+                 int(to_owner)))
             return cur.lastrowid
     except sqlite3.Error as e:
         log.error("hub.add_ticket: %s", e)
         return None
 
 
-def pending_tickets() -> list[sqlite3.Row]:
+def ticket(ticket_id: int) -> sqlite3.Row | None:
     with connect() as con:
-        return con.execute("SELECT * FROM tickets WHERE forwarded = 0 ORDER BY id").fetchall()
+        return con.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+
+
+def pending_tickets() -> list[sqlite3.Row]:
+    """Звернення, які головний адмін-бот ще не переслав власнику."""
+    with connect() as con:
+        return con.execute("SELECT * FROM tickets WHERE forwarded = 0 AND to_owner = 1 "
+                           "ORDER BY id").fetchall()
+
+
+def escalate(ticket_id: int, by_name: str | None) -> bool:
+    """Передає звернення власнику: головний адмін-бот перешле його найближчим часом.
+    False, якщо його вже передано."""
+    with connect() as con:
+        cur = con.execute("UPDATE tickets SET to_owner = 1, forwarded = 0, escalated_by = ? "
+                          "WHERE id = ? AND to_owner = 0", (by_name, ticket_id))
+        return cur.rowcount == 1
+
+
+# ---------- адміни окремих ботів ----------
+
+def bot_admins(bot: str) -> list[sqlite3.Row]:
+    with connect() as con:
+        return con.execute("SELECT * FROM bot_admins WHERE bot = ? ORDER BY added", (bot,)).fetchall()
+
+
+def is_bot_admin(bot: str, user_id: int) -> bool:
+    try:
+        with connect() as con:
+            return con.execute("SELECT 1 FROM bot_admins WHERE bot = ? AND user_id = ?",
+                               (bot, user_id)).fetchone() is not None
+    except sqlite3.Error as e:
+        log.warning("hub.is_bot_admin: %s", e)
+        return False
+
+
+def add_bot_admin(bot: str, user_id: int, name: str | None, by: int | None = None) -> bool:
+    """True, якщо адміна додано (False — він уже був)."""
+    with connect() as con:
+        cur = con.execute("INSERT OR IGNORE INTO bot_admins VALUES (?, ?, ?, ?, ?)",
+                          (bot, user_id, name, int(time.time()), by))
+        if cur.rowcount == 0 and name:
+            con.execute("UPDATE bot_admins SET name = ? WHERE bot = ? AND user_id = ?", (name, bot, user_id))
+        return cur.rowcount == 1
+
+
+def remove_bot_admin(bot: str, user_id: int) -> None:
+    with connect() as con:
+        con.execute("DELETE FROM bot_admins WHERE bot = ? AND user_id = ?", (bot, user_id))
+
+
+def add_bot_ticket_msgs(bot: str, ticket_id: int, msgs: list[tuple[int, int]]) -> None:
+    """msgs: (chat_id адміна, message_id) повідомлень зі зверненням у чаті самого бота."""
+    with connect() as con:
+        con.executemany("INSERT OR REPLACE INTO bot_ticket_msgs VALUES (?, ?, ?, ?)",
+                        [(bot, c, m, ticket_id) for c, m in msgs])
+
+
+def ticket_by_bot_msg(bot: str, admin_chat: int, msg_id: int) -> sqlite3.Row | None:
+    with connect() as con:
+        return con.execute(
+            "SELECT t.* FROM bot_ticket_msgs m JOIN tickets t ON t.id = m.ticket_id "
+            "WHERE m.bot = ? AND m.admin_chat = ? AND m.msg_id = ?", (bot, admin_chat, msg_id)).fetchone()
 
 
 def mark_forwarded(ticket_id: int, msgs: list[tuple[int, int]]) -> None:
@@ -152,6 +229,12 @@ def ticket_by_admin_msg(admin_chat: int, msg_id: int) -> sqlite3.Row | None:
 def mark_answered(ticket_id: int) -> None:
     with connect() as con:
         con.execute("UPDATE tickets SET answered = 1 WHERE id = ?", (ticket_id,))
+
+
+def set_to_owner(ticket_id: int) -> None:
+    """Звернення, яке не вдалося доставити адмінам бота, переходить власнику."""
+    with connect() as con:
+        con.execute("UPDATE tickets SET to_owner = 1 WHERE id = ?", (ticket_id,))
 
 
 def usage_stats(bot: str) -> dict:

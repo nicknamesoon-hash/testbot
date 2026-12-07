@@ -264,6 +264,8 @@ async def card_view(name: str, note: str = "") -> tuple[str, InlineKeyboardMarku
     rows.append([Btn("📜 Лог", callback_data=f"act:log:{name}"),
                  Btn("📄 Весь лог", callback_data=f"act:logfile:{name}"),
                  Btn("🚫 Бани", callback_data=f"bans:{name}")])
+    if k == "template":
+        rows.append([Btn("👥 Адміни бота", callback_data=f"badm:{name}")])
     if link(m):
         rows.append([Btn(f"🔗 Відкрити @{m['username']}", url=link(m))])
     if name != SELF:
@@ -578,6 +580,114 @@ async def on_bans_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             pass
 
 
+# ---------- адміни окремих ботів ----------
+
+def bot_admins_view(name: str) -> tuple[str, InlineKeyboardMarkup]:
+    title = hub.titles().get(name, name)
+    admins = hub.bot_admins(name)
+    lines = [f"👥 <b>Адміни бота «{e(title)}»</b>",
+             "Отримують звернення користувачів у чаті цього бота, відповідають на них, банять у "
+             "ньому, бачать статистику й можуть додавати інших адмінів (меню /admin у боті). "
+             "Складне звернення передають вам кнопкою «⬆️ Власнику»."]
+    if not admins:
+        lines.append("\nАдмінів немає: звернення цього бота приходять вам сюди.")
+    rows = []
+    for r in admins:
+        label = r["name"] or str(r["user_id"])
+        lines.append(f"• {e(label)} (<code>{r['user_id']}</code>)")
+        rows.append([Btn(f"❌ Прибрати {label}"[:60], callback_data=f"badmdel:{name}:{r['user_id']}")])
+    rows.append([Btn("➕ Додати адміна", callback_data=f"badmadd:{name}")])
+    rows.append([Btn("⬅️ До бота", callback_data=f"bot:{name}")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def on_bot_admins_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not is_admin(update):
+        return await deny(update)
+    data = q.data or ""
+    if data.startswith("badmdel:"):
+        _, name, uid = data.split(":", 2)
+        await asyncio.to_thread(hub.remove_bot_admin, name, int(uid))
+        await clear_bot_admin_commands(name, int(uid))
+        await q.answer("Прибрано")
+    else:
+        name = data.split(":", 1)[1]
+        await q.answer()
+    if not manager.exists(name):
+        return await edit(q, *(await bots_view()))
+    await edit(q, *(await asyncio.to_thread(bot_admins_view, name)))
+
+
+async def clear_bot_admin_commands(name: str, uid: int) -> None:
+    """Прибирає /admin з меню колишнього адміна в його боті."""
+    token = manager.bot_token(name)
+    if not token:
+        return
+    try:
+        async with telegram.Bot(token) as b:
+            await b.delete_my_commands(scope=BotCommandScopeChat(uid))
+    except TelegramError as ex:
+        log.info("delete_my_commands %s/%s: %s", name, uid, ex)
+
+
+# Те саме, що botadmin.ADMIN_COMMANDS у шаблоні.
+BOT_ADMIN_COMMANDS = [("start", "Почати"), ("support", "Написати в підтримку"), ("help", "Довідка"),
+                      ("admin", "Адмін-меню бота")]
+
+
+async def add_bot_admin(name: str, uid: int, who_name: str | None, by: int) -> str:
+    """Додає адміна боту name і вітає його від імені того бота."""
+    who_name = who_name or await asyncio.to_thread(hub.user_name, uid)
+    added = await asyncio.to_thread(hub.add_bot_admin, name, uid, who_name, by)
+    label = who_name or uid
+    if not added:
+        return f"{label} уже адмін цього бота."
+    token = manager.bot_token(name)
+    try:
+        if not token:
+            raise TelegramError("немає токена бота")
+        async with telegram.Bot(token) as b:
+            await b.set_my_commands(BOT_ADMIN_COMMANDS, scope=BotCommandScopeChat(uid))
+            await b.send_message(uid, "✅ Вас призначено адміністратором цього бота. Звернення "
+                                      "користувачів приходитимуть сюди. /admin — меню.")
+        return f"✅ {label} тепер адмін бота."
+    except TelegramError:
+        return (f"✅ {label} тепер адмін бота, але бот не зміг йому написати: нехай відкриє бота й "
+                "натисне /start, інакше звернення до нього не дійдуть.")
+
+
+async def badm_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    if not is_admin(update):
+        await deny(update)
+        return ConversationHandler.END
+    name = q.data.split(":", 1)[1]
+    context.user_data["badm_bot"] = name
+    await q.answer()
+    title = (await asyncio.to_thread(hub.titles)).get(name, name)
+    await q.message.reply_text(f"👥 Новий адмін бота «{title}». {ASK_ID}")
+    return BADM_ID
+
+
+async def badm_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    uid, who_name = id_from_message(update.effective_message)
+    if uid is None:
+        await update.effective_message.reply_text(BAD_ID)
+        return BADM_ID
+    name = context.user_data.pop("badm_bot", None)
+    if not name or not manager.exists(name):
+        await update.effective_message.reply_text("Такого бота вже немає.")
+        return ConversationHandler.END
+    if who_name:
+        await asyncio.to_thread(hub.remember_name, uid, who_name)
+    await update.effective_message.reply_text(
+        await add_bot_admin(name, uid, who_name, update.effective_user.id))
+    text, kb = await asyncio.to_thread(bot_admins_view, name)
+    await update.effective_message.reply_html(text, reply_markup=kb)
+    return ConversationHandler.END
+
+
 # ---------- білий список ----------
 
 async def access_view() -> tuple[str, InlineKeyboardMarkup]:
@@ -645,7 +755,7 @@ async def on_access_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 # ---------- діалоги: новий бот, бан за ID, доступ за ID ----------
 
-NB_TITLE, NB_TOKEN, BAN_ID, ACC_ID = range(4)
+NB_TITLE, NB_TOKEN, BAN_ID, ACC_ID, BADM_ID = range(5)
 TEXT_IN = filters.TEXT & ~filters.COMMAND & ~MENU
 
 
@@ -798,7 +908,7 @@ async def acc_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 
 async def conv_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    for k in ("newbot", "ban_scope"):
+    for k in ("newbot", "ban_scope", "badm_bot"):
         context.user_data.pop(k, None)
     await update.effective_message.reply_text("Скасовано.", reply_markup=menu_kb(update.effective_user.id))
     return ConversationHandler.END
@@ -807,7 +917,7 @@ async def conv_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
 async def menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Кнопка меню: і поза діалогом, і посеред нього (тоді діалог скасовується)."""
     text = update.effective_message.text
-    for k in ("newbot", "ban_scope"):
+    for k in ("newbot", "ban_scope", "badm_bot"):
         context.user_data.pop(k, None)
     if text == B_NEW:
         return await newbot_start(update, context)
@@ -873,8 +983,9 @@ async def forward_tickets(app: Application) -> None:
         title = titles.get(t["bot"], t["bot"])
         kind = t["file_type"] if t["file_id"] else None
         attach = f"📎 {MEDIA_NAMES.get(kind, kind)}\n" if kind else ""
-        text = (f"🆘 <b>{e(title)}</b> · {e(t['user_name'] or '?')} "
-                f"(<code>{t['user_id']}</code>)\n\n{attach}{e(t['text'])}\n\n"
+        via = (f"⬆️ Передав адмін бота: {e(t['escalated_by'])}\n" if t["escalated_by"] else "")
+        text = (f"🆘 <b>{e(title)}</b> · #{t['id']} · {e(t['user_name'] or '?')} "
+                f"(<code>{t['user_id']}</code>)\n{via}\n{attach}{e(t['text'])}\n\n"
                 "<i>Відповідайте реплаєм (текстом, фото чи файлом) на це повідомлення.</i>")
         kb = None
         if t["user_id"]:
@@ -979,6 +1090,7 @@ async def try_support_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not token:
         await msg.reply_text(f"❌ Не знайшов токен бота «{t['bot']}» (його видалено?).")
         return True
+    bot_admins = await asyncio.to_thread(hub.bot_admins, t["bot"])
     try:
         async with telegram.Bot(token) as b:
             if media:
@@ -988,6 +1100,14 @@ async def try_support_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                                  caption=caption[:1024], filename=filename)
             else:
                 await b.send_message(t["chat_id"], f"💬 Відповідь підтримки:\n\n{msg.text}")
+            # Адміни бота бачать, що власник відповів (у чаті свого бота).
+            copy = (f"👑 Власник відповів на звернення #{t['id']} ({t['user_name'] or '?'}):\n\n"
+                    + (msg.text or msg.caption or f"[{MEDIA_NAMES.get(media[0], 'вкладення')}]"))
+            for a in bot_admins:
+                try:
+                    await b.send_message(a["user_id"], copy[:4000])
+                except TelegramError as ex:
+                    log.info("Копія відповіді адміну бота %s: %s", a["user_id"], ex)
     except TelegramError as ex:
         await msg.reply_text(f"❌ Не вдалося надіслати: {ex}")
         return True
@@ -1012,12 +1132,14 @@ def register(app: Application, help_handler=None) -> None:
                       MessageHandler(filters.Text([B_NEW]), newbot_start),
                       CallbackQueryHandler(newbot_start, pattern=r"^newbot$"),
                       CallbackQueryHandler(ban_start, pattern=r"^banadd:"),
-                      CallbackQueryHandler(acc_start, pattern=r"^accadd$")],
+                      CallbackQueryHandler(acc_start, pattern=r"^accadd$"),
+                      CallbackQueryHandler(badm_start, pattern=r"^badmadd:")],
         states={
             NB_TITLE: [MessageHandler(TEXT_IN, newbot_title)],
             NB_TOKEN: [MessageHandler(TEXT_IN, newbot_token)],
             BAN_ID: [MessageHandler((TEXT_IN | filters.FORWARDED) & ~MENU, ban_id)],
             ACC_ID: [MessageHandler((TEXT_IN | filters.FORWARDED) & ~MENU, acc_id)],
+            BADM_ID: [MessageHandler((TEXT_IN | filters.FORWARDED) & ~MENU, badm_id)],
         },
         fallbacks=[CommandHandler("cancel", conv_cancel), MessageHandler(MENU, menu_button)],
         allow_reentry=True,
@@ -1033,3 +1155,4 @@ def register(app: Application, help_handler=None) -> None:
     app.add_handler(CallbackQueryHandler(on_admin_button, pattern=r"^(bots$|bot:|act:|rb:|rbt:|delok:)"))
     app.add_handler(CallbackQueryHandler(on_bans_button, pattern=r"^(bans:|unban:|ban:)"))
     app.add_handler(CallbackQueryHandler(on_access_button, pattern=r"^(accok:|accdel:)"))
+    app.add_handler(CallbackQueryHandler(on_bot_admins_button, pattern=r"^(badm:|badmdel:)"))

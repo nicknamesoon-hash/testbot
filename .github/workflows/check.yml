@@ -14,7 +14,7 @@ jobs:
           python-version: "3.14"
       - run: pip install -r requirements.txt
       - name: Compile
-        run: python -m py_compile bot.py admin.py manager.py hub.py templates/py/bot.py
+        run: python -m py_compile bot.py admin.py manager.py hub.py templates/py/bot.py templates/py/botadmin.py
       - name: Import without starting
         run: python -c "import bot"
       - name: Import the new-bot template (as admin.py lays it out)
