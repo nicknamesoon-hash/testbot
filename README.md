@@ -1,6 +1,8 @@
-# testbot
+# adminbot
 
-Тестовий Telegram-бот (@PizdabolChatAIBot), що працює на Android-телефоні в Homedroid.
+Адмін-бот @NicknamesoonsAdminBot: керує мережею Telegram-ботів, що працюють на Android-телефоні
+в Homedroid (тека на телефоні — `adminbot`). Інші боти мережі створюються з шаблону
+`templates/py`, напр. @PizdabolChatAIBot (тека `testbot`).
 
 **Як вносити зміни:** пуш у `main` → телефон за ~1 хв підтягує коміт, перевстановлює
 залежності, якщо вони змінились, і перезапускає бота. Результат приходить адміну в Telegram.

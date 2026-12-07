@@ -36,7 +36,7 @@ import manager
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-log = logging.getLogger("testbot")
+log = logging.getLogger("adminbot")
 
 STARTED = time.time()
 TZ = ZoneInfo(os.environ.get("TZ", "Europe/Kyiv"))
@@ -108,7 +108,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"⏱ Бот працює: {fmt_uptime(time.time() - STARTED)}\n"
         f"💾 Вільно на телефоні: {disk.free / 2**30:.1f} з {disk.total / 2**30:.1f} ГБ\n"
         f"🐍 Python {platform.python_version()}, python-telegram-bot {telegram.__version__}\n"
-        f"🖥 {platform.machine()}, бот: {os.environ.get('BOT_NAME', 'testbot')}"
+        f"🖥 {platform.machine()}, бот: {os.environ.get('BOT_NAME', 'adminbot')}"
     )
     await update.effective_message.reply_html(text)
 

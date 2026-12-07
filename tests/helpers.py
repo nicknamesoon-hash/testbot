@@ -12,7 +12,7 @@ if ROOT not in sys.path:
 
 # Значення за замовчуванням для модулів, що читають оточення при імпорті (admin.py).
 os.environ.setdefault("ADMIN_ID", "42")
-os.environ.setdefault("BOT_NAME", "testbot")
+os.environ.setdefault("BOT_NAME", "adminbot")
 
 import hub  # noqa: E402
 import manager  # noqa: E402

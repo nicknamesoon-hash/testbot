@@ -44,7 +44,7 @@ import manager
 
 log = logging.getLogger("admin")
 
-SELF = os.environ.get("BOT_NAME", "testbot")
+SELF = os.environ.get("BOT_NAME", "adminbot")
 OWNERS = {int(x) for x in os.environ.get("ADMIN_ID", "").replace(" ", "").split(",") if x.isdigit()}
 ADMINS = OWNERS  # сумісність: власники з .env
 SUPPORT_POLL = 5  # секунд між перевірками нових звернень

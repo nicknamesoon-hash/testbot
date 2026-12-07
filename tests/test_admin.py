@@ -56,13 +56,13 @@ class AdminHandlersTest(TempBots):
         return [d.get("text", "") for e, d in self.calls if e == "answerCallbackQuery"]
 
     def test_self_rollback_to_version_without_admin_is_blocked(self):
-        old, new = self.git_bot("testbot", [{"bot.py": "v1"}, {"admin.py": "x"}])
+        old, new = self.git_bot("adminbot", [{"bot.py": "v1"}, {"admin.py": "x"}])
         with mock.patch.object(manager, "git_checkout") as checkout:
-            self.run_updates(self.callback(OWNER, f"rb:testbot:{old[:12]}"))
+            self.run_updates(self.callback(OWNER, f"rb:adminbot:{old[:12]}"))
         checkout.assert_not_called()
         self.assertTrue(any("немає адмін-бота" in a for a in self.answers()), self.answers())
-        self.assertTrue(manager.autoupdate_on("testbot") is False)  # нічого не змінено
-        self.assertEqual(manager.kind("testbot"), "git")
+        self.assertTrue(manager.autoupdate_on("adminbot") is False)  # нічого не змінено
+        self.assertEqual(manager.kind("adminbot"), "git")
 
     def test_stranger_is_stopped_by_guard(self):
         self.git_bot("other", [{"bot.py": "v1"}])
@@ -78,9 +78,9 @@ class AdminHandlersTest(TempBots):
         self.assertFalse(os.path.isdir(os.path.join(self.bots, "other")))
 
     def test_cannot_delete_self(self):
-        self.git_bot("testbot", [{"bot.py": "v1"}])
-        self.run_updates(self.callback(OWNER, "delok:testbot"))
-        self.assertTrue(os.path.isdir(os.path.join(self.bots, "testbot")))
+        self.git_bot("adminbot", [{"bot.py": "v1"}])
+        self.run_updates(self.callback(OWNER, "delok:adminbot"))
+        self.assertTrue(os.path.isdir(os.path.join(self.bots, "adminbot")))
 
     def test_log_file_is_redacted(self):
         d = os.path.join(self.bots, "other")

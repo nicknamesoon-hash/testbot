@@ -4,7 +4,7 @@
 .disabled — бот вимкнено, .restart — перезапустити, .status.json — стан від runner,
 .autoupdate — автооновлення (git-ботів оновлює runner, шаблонних — адмін-бот при старті).
 
-Види ботів: "git" (тека — git-клон, як testbot), "template" (створений із templates/py,
+Види ботів: "git" (тека — git-клон, як adminbot), "template" (створений із templates/py,
 без git; поряд лежить .template_version), "other" (усе інше: лише старт/стоп/перезапуск).
 """
 import asyncio
