@@ -48,6 +48,8 @@ SELF = os.environ.get("BOT_NAME", "testbot")
 OWNERS = {int(x) for x in os.environ.get("ADMIN_ID", "").replace(" ", "").split(",") if x.isdigit()}
 ADMINS = OWNERS  # сумісність: власники з .env
 SUPPORT_POLL = 5  # секунд між перевірками нових звернень
+# Файл, без якого версія цього бота не вміє адмінити: на таку версію SELF не відкочується.
+SELF_REQUIRED = "admin.py"
 
 # ---------- кнопки головного меню (ReplyKeyboard) ----------
 B_BOTS, B_STATS, B_NEW = "🤖 Боти", "📊 Статистика", "➕ Новий бот"
@@ -239,14 +241,14 @@ async def card_view(name: str, note: str = "") -> tuple[str, InlineKeyboardMarku
         lines.append(f"Автооновлення: {'✅ увімкнено' if manager.autoupdate_on(name) else '❌ вимкнено'}")
     lines.append(f"Лог: {manager.fmt_size(i['log_size'])}")
     try:
-        u = hub.usage_stats(name)
+        u = await asyncio.to_thread(hub.usage_stats, name)
         lines.append(f"Сьогодні: {u['users_today']} корист., {u['msgs_today']} повідом.; "
                      f"7 днів: {u['users_7d']} / {u['msgs_7d']}")
         if u["open_tickets"]:
             lines.append(f"🆘 Відкритих звернень: {u['open_tickets']}")
     except Exception as ex:
         log.warning("usage_stats(%s): %s", name, ex)
-    err = manager.last_error(name)
+    err = await asyncio.to_thread(manager.last_error, name)
     if err:
         lines.append(f"Остання помилка в лозі:\n<code>{e(err)}</code>")
     if note:
@@ -259,9 +261,13 @@ async def card_view(name: str, note: str = "") -> tuple[str, InlineKeyboardMarku
                      Btn("⏪ Відкат", callback_data=f"act:rollback:{name}")])
         rows.append([Btn(f"Автооновлення: {'✅' if manager.autoupdate_on(name) else '❌'}",
                          callback_data=f"act:auto:{name}")])
-    rows.append([Btn("📜 Лог", callback_data=f"act:log:{name}"), Btn("🚫 Бани", callback_data=f"bans:{name}")])
+    rows.append([Btn("📜 Лог", callback_data=f"act:log:{name}"),
+                 Btn("📄 Весь лог", callback_data=f"act:logfile:{name}"),
+                 Btn("🚫 Бани", callback_data=f"bans:{name}")])
     if link(m):
         rows.append([Btn(f"🔗 Відкрити @{m['username']}", url=link(m))])
+    if name != SELF:
+        rows.append([Btn("🗑 Видалити бота", callback_data=f"act:delete:{name}")])
     rows.append([Btn("🔃 Стан", callback_data=f"bot:{name}"), Btn("⬅️ Усі боти", callback_data="bots")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -327,19 +333,45 @@ async def on_admin_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         _, name, sha = data.split(":", 2)
         if not manager.exists(name):
             return await q.answer("Такого бота вже немає", show_alert=True)
+        if name == SELF and not await manager.git_has_file(name, sha, SELF_REQUIRED):
+            # Версія без адмінки: після відкату керувати ботами (і повернути автооновлення)
+            # стало б нічим, а нові коміти телефон би вже не підтягував.
+            return await q.answer("У цій версії ще немає адмін-бота: після відкату керувати було б "
+                                  "нічим. Виберіть новішу.", show_alert=True)
         manager.set_autoupdate(name, False)  # інакше runner за хвилину поверне новішу версію
         return await long_op(q, name, f"Відкат до {sha[:7]}", lambda: manager.git_checkout(name, sha))
+    if data.startswith("delok:"):
+        return await delete_bot(q, data[6:], update)
     _, action, name = data.split(":", 2)
     if not manager.exists(name):
         return await q.answer("Такого бота вже немає", show_alert=True)
     if action == "log":
         await q.answer()
-        tail = manager.log_tail(name, 30) or "(лог порожній)"
+        tail = await asyncio.to_thread(manager.log_tail, name, 30) or "(лог порожній)"
         text = e(tail)
         if len(text) > 3900:
             text = text[-3900:]
             text = text[text.find("\n") + 1:] or text
         return await q.message.reply_html(f"<b>{e(name)}</b>\n<pre>{text}</pre>")
+    if action == "logfile":
+        data_ = await asyncio.to_thread(manager.full_log, name)
+        if not data_:
+            return await q.answer("Лог порожній", show_alert=True)
+        await q.answer()
+        return await q.message.reply_document(
+            data_, filename=f"{name}-{time.strftime('%Y%m%d-%H%M')}.log",
+            caption=f"📄 Лог «{name}» (токени приховано)")
+    if action == "delete":
+        if not is_owner(update.effective_user.id):
+            return await deny(update, owner_only=True)
+        if name == SELF:
+            return await q.answer("Себе видалити не можна.", show_alert=True)
+        await q.answer()
+        return await edit(q, f"🗑 Видалити бота <b>{e(name)}</b> назавжди?\n\n"
+                             "Буде видалено теку з кодом, налаштуваннями (.env з токеном), venv і "
+                             "логами. Статистика й бани в спільній базі лишаться. Відновити не вийде.",
+                          InlineKeyboardMarkup([[Btn("🗑 Так, видалити", callback_data=f"delok:{name}")],
+                                                [Btn("⬅️ Ні, назад", callback_data=f"bot:{name}")]]))
     if action == "update":
         return await long_op(q, name, "Оновлення", lambda: manager.update(name))
     if action == "rollback":
@@ -373,6 +405,31 @@ async def on_admin_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await edit(q, *(await card_view(name, note)))
 
 
+async def delete_bot(q, name: str, update: Update) -> None:
+    if not is_owner(update.effective_user.id):
+        return await deny(update, owner_only=True)
+    if name == SELF:
+        return await q.answer("Себе видалити не можна.", show_alert=True)
+    if not manager.exists(name):
+        await q.answer("Такого бота вже немає", show_alert=True)
+        return await edit(q, *(await bots_view()))
+    lock = _locks[name]
+    if lock.locked():
+        return await q.answer("Уже виконується, зачекайте", show_alert=True)
+    await q.answer()
+    async with lock:
+        await edit(q, f"⏳ Зупиняю й видаляю «{e(name)}»…", None)
+        try:
+            result = await manager.delete(name)
+            await asyncio.to_thread(hub.forget_bot, name)
+            note = f"✅ {e(result)}"
+        except Exception as ex:
+            log.exception("delete %s", name)
+            note = f"❌ Не вдалося видалити «{e(name)}»: {e(ex)}"
+    text, kb = await bots_view()
+    await edit(q, f"{note}\n\n{text}", kb)
+
+
 async def rollback_menu(q, name: str) -> None:
     k = manager.kind(name)
     back = [Btn("⬅️ Назад", callback_data=f"bot:{name}")]
@@ -389,13 +446,18 @@ async def rollback_menu(q, name: str) -> None:
     except Exception as ex:
         return await edit(q, f"❌ Не вдалося отримати історію: {e(ex)}", InlineKeyboardMarkup([back]))
     rows = []
+    hidden = 0
     for sha, subject, when in commits:
+        if name == SELF and sha != head and not await manager.git_has_file(name, sha, SELF_REQUIRED):
+            hidden += 1  # версії без адмінки: відкат на них відрізав би керування
+            continue
         mark = "✓ " if sha == head else ""
         rows.append([Btn(f"{mark}{sha[:7]} · {when} · {subject}"[:60], callback_data=f"rb:{name}:{sha[:12]}")])
     rows.append(back)
+    note = (f"\nСтаріші версії ({hidden}) приховано: у них ще немає адмін-бота." if hidden else "")
     await edit(q, f"⏪ <b>{e(name)}</b>: на яку версію повернутись? ✓ — поточна.\n"
                   "Автооновлення вимкнеться, щоб runner не повернув новішу версію; "
-                  "увімкнути назад — у картці бота.", InlineKeyboardMarkup(rows))
+                  f"увімкнути назад — у картці бота.{note}", InlineKeyboardMarkup(rows))
 
 
 # ---------- /stats ----------
@@ -403,6 +465,11 @@ async def rollback_menu(q, name: str) -> None:
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         return await deny(update)
+    text = await asyncio.to_thread(stats_text)  # багато звернень до бази й диска
+    await update.effective_message.reply_html(text)
+
+
+def stats_text() -> str:
     status = manager.read_status()
     names = manager.list_bots()
     titles = hub.titles()
@@ -433,7 +500,9 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"💾 Вільно: {disk.free / 2**30:.1f} з {disk.total / 2**30:.1f} ГБ\n"
             f"🚫 Банів: {bans}")
     text = head + "\n\n" + "\n\n".join(blocks)
-    await update.effective_message.reply_html(text[:4000])
+    if len(text) > 4000:  # обрізати по межі блоку, щоб не розірвати HTML-тег
+        text = text[:4000].rsplit("\n\n", 1)[0] + "\n\n…"
+    return text
 
 
 # ---------- бани ----------
@@ -443,6 +512,10 @@ def ban_label(r) -> str:
 
 
 async def bans_view(scope: str | None) -> tuple[str, InlineKeyboardMarkup]:
+    return await asyncio.to_thread(_bans_view, scope)
+
+
+def _bans_view(scope: str | None) -> tuple[str, InlineKeyboardMarkup]:
     """scope=None — усі бани; scope=бот — бани цього бота і мережеві."""
     titles = hub.titles()
     rows_db = hub.list_bans(scope)
@@ -508,6 +581,10 @@ async def on_bans_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # ---------- білий список ----------
 
 async def access_view() -> tuple[str, InlineKeyboardMarkup]:
+    return await asyncio.to_thread(_access_view)
+
+
+def _access_view() -> tuple[str, InlineKeyboardMarkup]:
     lines = ["👥 <b>Білий список адмін-бота</b>",
              "Власники (з .env): " + ", ".join(f"<code>{o}</code>" for o in sorted(OWNERS))]
     rows = []
@@ -518,8 +595,7 @@ async def access_view() -> tuple[str, InlineKeyboardMarkup]:
         name = r["name"] or str(r["user_id"])
         lines.append(f"• {e(name)} (<code>{r['user_id']}</code>)")
         rows.append([Btn(f"❌ Прибрати {name}"[:60], callback_data=f"accdel:{r['user_id']}")])
-    with hub.connect() as con:
-        reqs = con.execute("SELECT * FROM access_requests ORDER BY created DESC LIMIT 10").fetchall()
+    reqs = hub.access_requests(10)
     if reqs:
         lines.append("\n<b>Запити доступу:</b>")
     for r in reqs:
@@ -552,9 +628,9 @@ async def on_access_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     data = q.data or ""
     if data.startswith("accok:"):
         uid = int(data[6:])
-        with hub.connect() as con:
-            r = con.execute("SELECT name FROM access_requests WHERE user_id = ?", (uid,)).fetchone()
-        await grant(context, uid, r["name"] if r else hub.user_name(uid))
+        name = (await asyncio.to_thread(hub.access_request_name, uid)
+                or await asyncio.to_thread(hub.user_name, uid))
+        await grant(context, uid, name)
         await q.answer("✅ Доступ надано")
     elif data.startswith("accdel:"):
         uid = int(data[7:])
@@ -758,6 +834,35 @@ def admin_commands() -> list[tuple[str, str]]:
 
 # ---------- підтримка ----------
 
+MEDIA_KINDS = ("photo", "document", "voice", "video", "audio")
+MEDIA_NAMES = {"photo": "фото", "document": "файл", "voice": "голосове", "video": "відео", "audio": "аудіо"}
+MEDIA_FILTER = filters.PHOTO | filters.Document.ALL | filters.VOICE | filters.VIDEO | filters.AUDIO
+
+
+def media_of(msg) -> tuple[str, str, str | None] | None:
+    """(вид, file_id, ім'я файлу) вкладення повідомлення або None."""
+    if msg.photo:
+        return "photo", msg.photo[-1].file_id, None
+    for k in MEDIA_KINDS[1:]:
+        obj = getattr(msg, k, None)
+        if obj:
+            return k, obj.file_id, getattr(obj, "file_name", None)
+    return None
+
+
+async def copy_media(src: telegram.Bot, dst: telegram.Bot, chat_id: int, kind: str, file_id: str,
+                     caption: str | None = None, filename: str | None = None, **kw):
+    """Пересилає файл між різними ботами: file_id чинний лише в боті, що його отримав,
+    тож файл завантажується токеном src і відправляється заново токеном dst (до 20 МБ)."""
+    f = await src.get_file(file_id)
+    data = bytes(await f.download_as_bytearray())
+    send = {"photo": dst.send_photo, "document": dst.send_document, "voice": dst.send_voice,
+            "video": dst.send_video, "audio": dst.send_audio}[kind]
+    if filename is None and f.file_path:
+        filename = os.path.basename(f.file_path)
+    return await send(chat_id, data, caption=caption, filename=filename, **kw)
+
+
 async def forward_tickets(app: Application) -> None:
     pending = await asyncio.to_thread(hub.pending_tickets)
     if not pending:
@@ -766,14 +871,17 @@ async def forward_tickets(app: Application) -> None:
     recipients = await asyncio.to_thread(admin_ids)
     for t in pending:
         title = titles.get(t["bot"], t["bot"])
+        kind = t["file_type"] if t["file_id"] else None
+        attach = f"📎 {MEDIA_NAMES.get(kind, kind)}\n" if kind else ""
         text = (f"🆘 <b>{e(title)}</b> · {e(t['user_name'] or '?')} "
-                f"(<code>{t['user_id']}</code>)\n\n{e(t['text'])}\n\n"
-                "<i>Відповідайте реплаєм на це повідомлення.</i>")
+                f"(<code>{t['user_id']}</code>)\n\n{attach}{e(t['text'])}\n\n"
+                "<i>Відповідайте реплаєм (текстом, фото чи файлом) на це повідомлення.</i>")
         kb = None
         if t["user_id"]:
             kb = InlineKeyboardMarkup([[
                 Btn(f"🚫 Бан у «{title}»"[:40], callback_data=f"ban:{t['bot']}:{t['user_id']}"),
                 Btn("⛔ Бан у мережі", callback_data=f"ban:*:{t['user_id']}")]])
+        src_token = manager.bot_token(t["bot"]) if kind else None
         sent = []
         for admin in recipients:
             try:
@@ -781,6 +889,23 @@ async def forward_tickets(app: Application) -> None:
                 sent.append((admin, m.message_id))
             except TelegramError as ex:
                 log.warning("Не вдалося переслати звернення %s адміну %s: %s", t["id"], admin, ex)
+                continue
+            if kind:
+                try:
+                    if not src_token:
+                        raise TelegramError("немає токена бота-джерела")
+                    async with telegram.Bot(src_token) as src:
+                        fm = await copy_media(src, app.bot, admin, kind, t["file_id"],
+                                              caption=f"📎 до звернення #{t['id']}",
+                                              reply_to_message_id=m.message_id)
+                    sent.append((admin, fm.message_id))  # реплай на файл теж іде користувачу
+                except Exception as ex:
+                    log.warning("Вкладення звернення %s: %s", t["id"], ex)
+                    try:
+                        await app.bot.send_message(admin, f"⚠️ Не вдалося переслати вкладення: {e(ex)}",
+                                                   parse_mode="HTML", reply_to_message_id=m.message_id)
+                    except TelegramError:
+                        pass
         if sent:
             await asyncio.to_thread(hub.mark_forwarded, t["id"], sent)
 
@@ -840,9 +965,12 @@ async def stop_background(app: Application) -> None:
 
 
 async def try_support_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Якщо адмін відповів реплаєм на звернення — надсилає відповідь користувачу. True, якщо так."""
+    """Якщо адмін відповів реплаєм на звернення (текстом або файлом) — надсилає відповідь
+    користувачу від імені того бота. True, якщо це була відповідь на звернення."""
     msg = update.effective_message
-    if not (is_admin(update) and msg and msg.reply_to_message and msg.text):
+    media = media_of(msg) if msg else None
+    if not (msg and msg.reply_to_message and (msg.text or media)
+            and await asyncio.to_thread(is_admin, update)):
         return False
     t = await asyncio.to_thread(hub.ticket_by_admin_msg, msg.chat_id, msg.reply_to_message.message_id)
     if not t:
@@ -853,13 +981,23 @@ async def try_support_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return True
     try:
         async with telegram.Bot(token) as b:
-            await b.send_message(t["chat_id"], f"💬 Відповідь підтримки:\n\n{msg.text}")
+            if media:
+                kind, file_id, filename = media
+                caption = "💬 Відповідь підтримки" + (f":\n\n{msg.caption}" if msg.caption else "")
+                await copy_media(context.bot, b, t["chat_id"], kind, file_id,
+                                 caption=caption[:1024], filename=filename)
+            else:
+                await b.send_message(t["chat_id"], f"💬 Відповідь підтримки:\n\n{msg.text}")
     except TelegramError as ex:
         await msg.reply_text(f"❌ Не вдалося надіслати: {ex}")
         return True
     await asyncio.to_thread(hub.mark_answered, t["id"])
     await msg.reply_text("✅ Відповідь надіслано.")
     return True
+
+
+async def support_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await try_support_reply(update, context)
 
 
 def register(app: Application, help_handler=None) -> None:
@@ -885,11 +1023,13 @@ def register(app: Application, help_handler=None) -> None:
         allow_reentry=True,
     ))
     app.add_handler(MessageHandler(MENU, menu_button))
+    # Реплай файлом на звернення (текстові реплаї ловить echo у bot.py через try_support_reply).
+    app.add_handler(MessageHandler(filters.REPLY & MEDIA_FILTER, support_media_reply))
     app.add_handler(CommandHandler("menu", menu_cmd))
     app.add_handler(CommandHandler("bots", bots_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("bans", bans_cmd))
     app.add_handler(CommandHandler("access", access_cmd))
-    app.add_handler(CallbackQueryHandler(on_admin_button, pattern=r"^(bots$|bot:|act:|rb:|rbt:)"))
+    app.add_handler(CallbackQueryHandler(on_admin_button, pattern=r"^(bots$|bot:|act:|rb:|rbt:|delok:)"))
     app.add_handler(CallbackQueryHandler(on_bans_button, pattern=r"^(bans:|unban:|ban:)"))
     app.add_handler(CallbackQueryHandler(on_access_button, pattern=r"^(accok:|accdel:)"))

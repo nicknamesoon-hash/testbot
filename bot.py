@@ -32,6 +32,7 @@ from telegram.ext import (
 
 import admin
 import hub
+import manager
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -162,7 +163,7 @@ async def logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             tail = "".join(f.readlines()[-min(n, 200):])
     except OSError:
         tail = "(лог порожній)"
-    text = html.escape(tail) or "(лог порожній)"
+    text = html.escape(manager.redact(tail)) or "(лог порожній)"
     if len(text) > 4000:  # Telegram limit is 4096 chars; cut at a line start, after escaping
         text = text[-4000:]
         text = text[text.find("\n") + 1:] or text

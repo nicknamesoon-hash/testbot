@@ -21,3 +21,5 @@ jobs:
         run: |
           d=$(mktemp -d) && cp -r templates/py/. "$d" && cp hub.py "$d"
           cd "$d" && python -c "import bot"
+      - name: Tests
+        run: python -m unittest discover -s tests -v

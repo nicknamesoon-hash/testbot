@@ -5,6 +5,7 @@
 забанених адміном у цьому боті або в усій мережі, бот ігнорує.
 Налаштування в .env: BOT_TOKEN (обов'язково), TZ.
 """
+import asyncio
 import logging
 import os
 import sys
@@ -39,7 +40,8 @@ HELP = (
 async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Забаненим — нічого, крім короткої відповіді на команди."""
     u, msg = update.effective_user, update.effective_message
-    if u and hub.is_banned(NAME, u.id):
+    # База — у потоці: SQLite може чекати, поки пише інший бот, а цикл бота не повинен стояти.
+    if u and await asyncio.to_thread(hub.is_banned, NAME, u.id):
         if msg and msg.text and msg.text.startswith("/"):
             await msg.reply_text("⛔ Вас заблоковано адміністратором.")
         raise ApplicationHandlerStop
@@ -48,7 +50,22 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def count(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     u = update.effective_user
     if u and update.effective_message:
-        hub.record(NAME, u.id, u.full_name + (f" @{u.username}" if u.username else ""))
+        await asyncio.to_thread(hub.record, NAME, u.id,
+                                u.full_name + (f" @{u.username}" if u.username else ""))
+
+
+MEDIA = filters.PHOTO | filters.Document.ALL | filters.VOICE | filters.VIDEO | filters.AUDIO
+
+
+def media_of(msg) -> tuple[str, str] | None:
+    """(вид, file_id) вкладення повідомлення або None."""
+    if msg.photo:
+        return "photo", msg.photo[-1].file_id
+    for kind in ("document", "voice", "video", "audio"):
+        obj = getattr(msg, kind, None)
+        if obj:
+            return kind, obj.file_id
+    return None
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -59,10 +76,12 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(HELP)
 
 
-async def send_ticket(update: Update, text: str) -> None:
+async def send_ticket(update: Update, text: str, media: tuple[str, str] | None = None) -> None:
     u = update.effective_user
     name = (u.full_name + (f" @{u.username}" if u.username else "")) if u else "?"
-    ok = hub.add_ticket(NAME, update.effective_chat.id, u.id if u else None, name, text)
+    kind, file_id = media or (None, None)
+    ok = await asyncio.to_thread(hub.add_ticket, NAME, update.effective_chat.id, u.id if u else None,
+                                 name, text, file_id, kind)
     await update.effective_message.reply_text(
         "✅ Повідомлення надіслано в підтримку. Відповідь прийде сюди."
         if ok else "😔 Не вдалося надіслати, спробуйте пізніше.")
@@ -75,7 +94,8 @@ async def support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         context.user_data["support"] = True
         await update.effective_message.reply_text(
-            "✍️ Напишіть одним повідомленням, що сталося. /cancel — скасувати.")
+            "✍️ Напишіть одним повідомленням, що сталося. Можна додати фото, файл чи голосове. "
+            "/cancel — скасувати.")
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -89,6 +109,15 @@ async def text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await send_ticket(update, msg.text)
     else:
         await msg.reply_text(msg.text)
+
+
+async def media_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Фото/файл/голосове: у режимі /support — звернення з вкладенням, інакше — підказка."""
+    msg = update.effective_message
+    if context.user_data.pop("support", False):
+        await send_ticket(update, msg.caption or "(без тексту)", media_of(msg))
+    else:
+        await msg.reply_text("Щоб надіслати це в підтримку, спершу натисніть /support.")
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -113,6 +142,7 @@ def main() -> None:
     app.add_handler(CommandHandler("support", support))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text))
+    app.add_handler(MessageHandler(MEDIA, media_msg))
     app.add_error_handler(on_error)
     app.run_polling(allowed_updates=[Update.MESSAGE], drop_pending_updates=True)
 

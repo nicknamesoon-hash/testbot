@@ -41,8 +41,15 @@ CREATE TABLE IF NOT EXISTS bots (bot TEXT PRIMARY KEY, title TEXT, username TEXT
 CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY, name TEXT, added INTEGER);
 CREATE TABLE IF NOT EXISTS access_requests (user_id INTEGER PRIMARY KEY, name TEXT, created INTEGER);
 """
+# Колонки, додані пізніше. CREATE TABLE IF NOT EXISTS не додає їх до вже створених таблиць.
+MIGRATIONS = [
+    "ALTER TABLE tickets ADD COLUMN file_id TEXT",    # file_id вкладення (у боті-джерелі)
+    "ALTER TABLE tickets ADD COLUMN file_type TEXT",  # photo / document / voice / video / audio
+]
 ALL = "*"  # bans.bot для бану в усій мережі ботів
 # Схему лише доповнюй: старі копії hub.py вже лежать у створених ботах.
+
+_ready: set[str] = set()  # бази, для яких схему вже перевірено в цьому процесі
 
 
 def db_path() -> str:
@@ -50,15 +57,36 @@ def db_path() -> str:
         os.environ.get("BOTS_DIR", "/root/bots"), ".hub", "hub.db")
 
 
+def _prepare(con: sqlite3.Connection, path: str) -> None:
+    """Раз на процес: WAL (кілька ботів пишуть одночасно, читачі не блокують), схема, міграції."""
+    if path in _ready:
+        return
+    try:
+        con.execute("PRAGMA journal_mode=WAL")  # зберігається у файлі бази
+    except sqlite3.OperationalError as e:
+        log.warning("WAL: %s", e)
+    con.executescript(SCHEMA)
+    for sql in MIGRATIONS:
+        try:
+            con.execute(sql)
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):
+                raise
+    con.commit()
+    _ready.add(path)
+
+
 @contextlib.contextmanager
 def connect():
     """З'єднання на одну операцію: commit у кінці (rollback при помилці), потім close."""
     path = db_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    con = sqlite3.connect(path, timeout=5)
+    if path not in _ready:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    con = sqlite3.connect(path, timeout=10)
     try:
         con.row_factory = sqlite3.Row
-        con.executescript(SCHEMA)
+        con.execute("PRAGMA busy_timeout = 10000")
+        _prepare(con, path)
         with con:
             yield con
     finally:
@@ -86,13 +114,15 @@ def record(bot: str, user_id: int, name: str | None = None) -> None:
         log.warning("hub.record: %s", e)
 
 
-def add_ticket(bot: str, chat_id: int, user_id: int | None, user_name: str, text: str) -> int | None:
+def add_ticket(bot: str, chat_id: int, user_id: int | None, user_name: str, text: str,
+               file_id: str | None = None, file_type: str | None = None) -> int | None:
+    """Звернення в підтримку; file_id/file_type — вкладення (file_id чинний лише в боті bot)."""
     try:
         with connect() as con:
             cur = con.execute(
-                "INSERT INTO tickets (bot, chat_id, user_id, user_name, text, created) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (bot, chat_id, user_id, user_name, text, int(time.time())))
+                "INSERT INTO tickets (bot, chat_id, user_id, user_name, text, created, file_id, file_type) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (bot, chat_id, user_id, user_name, text, int(time.time()), file_id, file_type))
             return cur.lastrowid
     except sqlite3.Error as e:
         log.error("hub.add_ticket: %s", e)
@@ -206,6 +236,12 @@ def set_bot_meta(bot: str, title: str | None = None, username: str | None = None
             con.execute("UPDATE bots SET username = ? WHERE bot = ?", (username, bot))
 
 
+def forget_bot(bot: str) -> None:
+    """Прибирає назву/username видаленого бота (статистика й бани лишаються)."""
+    with connect() as con:
+        con.execute("DELETE FROM bots WHERE bot = ?", (bot,))
+
+
 def titles() -> dict[str, str]:
     with connect() as con:
         return {r[0]: r[1] for r in con.execute("SELECT bot, title FROM bots WHERE title IS NOT NULL")}
@@ -236,6 +272,17 @@ def add_admin(user_id: int, name: str | None) -> None:
 def remove_admin(user_id: int) -> None:
     with connect() as con:
         con.execute("DELETE FROM admins WHERE user_id = ?", (user_id,))
+
+
+def access_requests(limit: int = 10) -> list[sqlite3.Row]:
+    with connect() as con:
+        return con.execute("SELECT * FROM access_requests ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+
+
+def access_request_name(user_id: int) -> str | None:
+    with connect() as con:
+        r = con.execute("SELECT name FROM access_requests WHERE user_id = ?", (user_id,)).fetchone()
+    return r["name"] if r else None
 
 
 def request_access(user_id: int, name: str) -> bool:

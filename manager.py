@@ -128,8 +128,17 @@ def restart(name: str) -> None:
     _touch(os.path.join(bot_dir(name), ".restart"))
 
 
+# Токени ботів (123456:AA…). Бібліотека пише відхилений токен у лог повністю.
+SECRET_RE = re.compile(r"\b(\d{5,}):[A-Za-z0-9_-]{30,}")
+
+
+def redact(text: str) -> str:
+    """Ховає токени ботів у тексті (лог, вивід команд), який показується в чаті."""
+    return SECRET_RE.sub(r"\1:***", text)
+
+
 def log_tail(name: str, n: int = 30) -> str:
-    """Останні n рядків bot.log (читає лише кінець файлу, лог може мати 1 МБ)."""
+    """Останні n рядків bot.log без токенів (читає лише кінець файлу, лог може мати 1 МБ)."""
     try:
         with open(os.path.join(bot_dir(name), "bot.log"), "rb") as f:
             f.seek(0, 2)
@@ -137,7 +146,18 @@ def log_tail(name: str, n: int = 30) -> str:
             lines = f.read().decode("utf-8", "replace").splitlines()
     except OSError:
         return ""
-    return "\n".join(lines[-n:])
+    return redact("\n".join(lines[-n:]))
+
+
+def full_log(name: str) -> bytes:
+    """Увесь bot.log (до 1 МБ, далі runner його ротує) без токенів, для відправки файлом."""
+    try:
+        with open(os.path.join(bot_dir(name), "bot.log"), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 2 * 1024 * 1024))
+            return redact(f.read().decode("utf-8", "replace")).encode("utf-8")
+    except OSError:
+        return b""
 
 
 ERROR_RE = re.compile(r"^[\w.]*(Error|Exception)\b|\b(ERROR|CRITICAL)\b")
@@ -187,7 +207,7 @@ async def install(name: str) -> tuple[bool, str]:
             stdout, _ = await asyncio.wait_for(p.communicate(), timeout=900)
         except (OSError, asyncio.TimeoutError) as e:
             return False, f"{' '.join(cmd[:3])}: {e}"
-        out.append(stdout.decode("utf-8", "replace"))
+        out.append(redact(stdout.decode("utf-8", "replace")))
         if p.returncode != 0:
             return False, "".join(out)[-2500:]
     return True, "".join(out)[-1000:]
@@ -277,7 +297,7 @@ async def run(cmd: list[str], cwd: str, timeout: int = 120) -> tuple[int, str]:
         return 124, f"{cmd[0]}: тайм-аут {timeout} с"
     except OSError as e:
         return 127, str(e)
-    return p.returncode, out.decode("utf-8", "replace").strip()
+    return p.returncode, redact(out.decode("utf-8", "replace").strip())
 
 
 async def install_any(name: str) -> tuple[bool, str]:
@@ -319,6 +339,12 @@ async def git_history(name: str, n: int = 8) -> tuple[list[tuple[str, str, str]]
     _, head = await git(name, "rev-parse", "HEAD")
     commits = [tuple(line.split("\x1f", 2)) for line in out.splitlines() if line.count("\x1f") == 2]
     return commits, head
+
+
+async def git_has_file(name: str, rev: str, path: str) -> bool:
+    """Чи є файл path у коміті rev (коміт має бути вже завантажений fetch-ем)."""
+    code, _ = await git(name, "cat-file", "-e", f"{rev}:{path}")
+    return code == 0
 
 
 async def git_checkout(name: str, target: str) -> str:
@@ -408,10 +434,15 @@ async def template_update(name: str) -> str:
     shutil.rmtree(prev, ignore_errors=True)
     os.makedirs(prev)
     old_req = _read(os.path.join(d, "requirements.txt"))
+    added = []  # файли, яких у бота ще не було: відкат їх прибере
     for _, rel in _template_files() + [("", ".template_version")]:
         if os.path.exists(os.path.join(d, rel)):
             os.makedirs(os.path.dirname(os.path.join(prev, rel)), exist_ok=True)
             shutil.copy2(os.path.join(d, rel), os.path.join(prev, rel))
+        else:
+            added.append(rel)
+    with open(os.path.join(prev, ADDED_LIST), "w", encoding="utf-8") as f:
+        f.write("\n".join(added))
     _copy_template(d)
     note = ""
     if _read(os.path.join(d, "requirements.txt")) != old_req:
@@ -419,6 +450,9 @@ async def template_update(name: str) -> str:
         note = "\nЗалежності оновлено." if ok else f"\n⚠️ Залежності не встановились:\n{out[-1500:]}"
     restart(name)
     return f"Шаблон {(old_v or '?')[:7]} → {new_v[:7]}{note}"
+
+
+ADDED_LIST = ".added"  # у .prev/: файли, додані оновленням шаблону
 
 
 def can_template_rollback(name: str) -> bool:
@@ -432,9 +466,18 @@ async def template_rollback(name: str) -> str:
     if not os.path.isdir(prev):
         raise RuntimeError("немає попередньої версії")
     old_req = _read(os.path.join(d, "requirements.txt"))
+    added = (_read(os.path.join(prev, ADDED_LIST)) or b"").decode("utf-8").splitlines()
+    for rel in added:  # файли, які принесло оновлення, а в старій версії їх не було
+        if rel and not os.path.isabs(rel) and ".." not in rel.split("/"):
+            try:
+                os.remove(os.path.join(d, rel))
+            except FileNotFoundError:
+                pass
     for root, _, names in os.walk(prev):
         for n in names:
             src = os.path.join(root, n)
+            if os.path.relpath(src, prev) == ADDED_LIST:
+                continue
             dst = os.path.join(d, os.path.relpath(src, prev))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
@@ -445,6 +488,41 @@ async def template_rollback(name: str) -> str:
         note = "\nЗалежності оновлено." if ok else f"\n⚠️ Залежності не встановились:\n{out[-1500:]}"
     restart(name)
     return f"Повернув шаблон {(bot_template_version(name) or '?')[:7]}{note}"
+
+
+async def delete(name: str, wait: float = 15) -> str:
+    """Зупиняє бота й видаляє його теку (з .env, venv і логами) та його deploy-ключ."""
+    d = bot_dir(name)
+    if not NAME_RE.match(name) or not os.path.isdir(d):
+        raise RuntimeError("такого бота немає")
+    disable(name)
+    deadline = time.time() + wait
+    while time.time() < deadline:  # runner помічає .disabled за ~3 с і зупиняє процес
+        st = read_status()
+        b = (st or {}).get("bots", {}).get(name)
+        if st is None or not b or not b.get("pid"):
+            break
+        await asyncio.sleep(1)
+    else:
+        raise RuntimeError("бот не зупинився, спробуйте ще раз за хвилину")
+    failed = []
+
+    def retry_writable(fn, path, exc):  # напр. об'єкти git бувають лише для читання
+        try:
+            os.chmod(path, 0o700)
+            fn(path)
+        except OSError:
+            failed.append(path)
+
+    shutil.rmtree(d, onexc=retry_writable)
+    for key in (f"/root/.ssh/bot_{name}", f"/root/.ssh/bot_{name}.pub"):
+        try:
+            os.remove(key)
+        except OSError:
+            pass
+    if failed:
+        raise RuntimeError(f"не вдалося видалити {len(failed)} файл(ів), напр. {failed[0]}")
+    return f"Бота «{name}» видалено."
 
 
 async def update(name: str) -> str:
