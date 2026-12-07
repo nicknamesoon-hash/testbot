@@ -1,0 +1,101 @@
+"""Бот, створений адмін-ботом із шаблону templates/py.
+
+Вміє /start, /help, /support (звернення в підтримку) і повторює текст. Кожне повідомлення
+рахується в спільній базі hub.py, звідки адмін-бот бере статистику й звернення.
+Налаштування в .env: BOT_TOKEN (обов'язково), TZ.
+"""
+import logging
+import os
+import sys
+
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
+
+import hub
+
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("bot")
+
+NAME = os.environ.get("BOT_NAME", os.path.basename(os.path.dirname(os.path.abspath(__file__))))
+
+HELP = (
+    "Я бот, що працює на домашньому сервері 📱\n\n"
+    "/support — написати в підтримку\n"
+    "/help — ця довідка\n\n"
+    "Будь-який інший текст я повторю."
+)
+
+
+async def count(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user and update.effective_message:
+        hub.record(NAME, update.effective_user.id)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(f"Привіт! 👋\n\n{HELP}")
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(HELP)
+
+
+async def send_ticket(update: Update, text: str) -> None:
+    u = update.effective_user
+    name = (u.full_name + (f" @{u.username}" if u.username else "")) if u else "?"
+    ok = hub.add_ticket(NAME, update.effective_chat.id, u.id if u else None, name, text)
+    await update.effective_message.reply_text(
+        "✅ Повідомлення надіслано в підтримку. Відповідь прийде сюди."
+        if ok else "😔 Не вдалося надіслати, спробуйте пізніше.")
+
+
+async def support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = " ".join(context.args or []).strip()
+    if text:
+        await send_ticket(update, text)
+    else:
+        context.user_data["support"] = True
+        await update.effective_message.reply_text(
+            "✍️ Напишіть одним повідомленням, що сталося. /cancel — скасувати.")
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("support", None)
+    await update.effective_message.reply_text("Скасовано.")
+
+
+async def text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if context.user_data.pop("support", False):
+        await send_ticket(update, msg.text)
+    else:
+        await msg.reply_text(msg.text)
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.error("Помилка під час обробки оновлення", exc_info=context.error)
+
+
+async def post_init(app: Application) -> None:
+    await app.bot.set_my_commands([("start", "Почати"), ("support", "Написати в підтримку"),
+                                   ("help", "Довідка")])
+    log.info("Бот @%s (%s) запущено", (await app.bot.get_me()).username, NAME)
+
+
+def main() -> None:
+    token = os.environ.get("BOT_TOKEN")
+    if not token:
+        sys.exit("BOT_TOKEN не задано")
+    app = Application.builder().token(token).post_init(post_init).build()
+    app.add_handler(TypeHandler(Update, count), group=-1)
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("support", support))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text))
+    app.add_error_handler(on_error)
+    app.run_polling(allowed_updates=[Update.MESSAGE], drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,8 +1,10 @@
-"""Тестовий Telegram-бот, що працює на телефоні (Homedroid / Alpine).
+"""Тестовий Telegram-бот, що працює на телефоні (Homedroid / Alpine), і адмін-бот для інших ботів.
 
 Команди: /start /help /ping /status /time /dice /buttons, а будь-який текст повертається назад.
+Адмінська частина (/bots /stats /newbot, підтримка) — у admin.py.
 Токен береться зі змінної оточення BOT_TOKEN (файл .env у папці бота).
 """
+import asyncio
 import logging
 import os
 import platform
@@ -15,7 +17,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import telegram
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -23,8 +25,12 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
+
+import admin
+import hub
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -33,11 +39,8 @@ log = logging.getLogger("testbot")
 STARTED = time.time()
 TZ = ZoneInfo(os.environ.get("TZ", "Europe/Kyiv"))
 HERE = os.path.dirname(os.path.abspath(__file__))
-ADMINS = {int(x) for x in os.environ.get("ADMIN_ID", "").replace(" ", "").split(",") if x.isdigit()}
-
-
-def is_admin(update: Update) -> bool:
-    return bool(update.effective_user) and update.effective_user.id in ADMINS
+ADMINS = admin.ADMINS
+is_admin = admin.is_admin
 
 
 def git_version() -> str:
@@ -77,11 +80,15 @@ def fmt_uptime(seconds: float) -> str:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     name = html.escape(update.effective_user.first_name) if update.effective_user else "друже"
-    await update.effective_message.reply_html(f"Привіт, {name}! 👋\n\n{HELP}")
+    await update.effective_message.reply_html(f"Привіт, {name}! 👋\n\n{help_for(update)}")
+
+
+def help_for(update: Update) -> str:
+    return HELP + ("\n\n" + admin.HELP if is_admin(update) else "")
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_html(HELP)
+    await update.effective_message.reply_html(help_for(update))
 
 
 async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -160,7 +167,14 @@ async def logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_html(f"<pre>{text}</pre>")
 
 
+async def count(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user and update.message:  # лише нові повідомлення, не кнопки
+        await asyncio.to_thread(hub.record, admin.SELF, update.effective_user.id)
+
+
 async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await admin.try_support_reply(update, context):
+        return
     await update.effective_message.reply_text(update.effective_message.text)
 
 
@@ -168,8 +182,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("Помилка під час обробки оновлення", exc_info=context.error)
 
 
-async def post_init(app: Application) -> None:
-    await app.bot.set_my_commands([
+COMMANDS = [
         ("start", "Почати"),
         ("ping", "Перевірити затримку"),
         ("status", "Стан бота і сервера"),
@@ -179,7 +192,18 @@ async def post_init(app: Application) -> None:
         ("version", "Версія коду"),
         ("id", "Мій Telegram ID"),
         ("help", "Довідка"),
-    ])
+]
+
+
+async def post_init(app: Application) -> None:
+    await app.bot.set_my_commands(COMMANDS)
+    for a in ADMINS:  # адміну в меню показуємо ще й адмінські команди
+        try:
+            await app.bot.set_my_commands(admin.COMMANDS + COMMANDS + [("logs", "Лог бота")],
+                                          scope=BotCommandScopeChat(a))
+        except telegram.error.TelegramError as e:
+            log.warning("set_my_commands для адміна %s: %s", a, e)
+    admin.start_background(app)
     me = await app.bot.get_me()
     log.info("Бот @%s запущено", me.username)
 
@@ -188,7 +212,10 @@ def main() -> None:
     token = os.environ.get("BOT_TOKEN")
     if not token:
         sys.exit("BOT_TOKEN не задано (botctl token <назва>)")
-    app = Application.builder().token(token).post_init(post_init).build()
+    app = (Application.builder().token(token)
+           .post_init(post_init).post_shutdown(admin.stop_background).build())
+    app.add_handler(TypeHandler(Update, count), group=-1)
+    admin.register(app)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("ping", ping))
@@ -199,7 +226,7 @@ def main() -> None:
     app.add_handler(CommandHandler("id", my_id))
     app.add_handler(CommandHandler("version", version))
     app.add_handler(CommandHandler("logs", logs))
-    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(like|dislike|count:)"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, echo))
     app.add_error_handler(on_error)
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
